@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const state = { data: null, tokenMode: "precise" };
+const state = { data: null, tokenMode: "precise", timeMode: "local" };
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -40,9 +40,29 @@ function fmtPct(value) {
   return `<span class="${cls}">${Number(value) >= 0 ? '+' : ''}${Number(value).toFixed(2)}%</span>`;
 }
 
+function parseTimeValue(value) {
+  if (!value) return null;
+  let text = String(value).trim();
+  // Hour/minute bucket keys are UTC+8 wall time but do not carry a timezone.
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(text)) {
+    text = text.replace(' ', 'T') + '+08:00';
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(text.replace('+08:00',''))) text = text.replace('+08:00', ':00+08:00');
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(text)) {
+    text += '+08:00';
+  }
+  const date = new Date(text);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 function shortTime(value) {
-  if (!value) return '—';
-  return String(value).replace('T', ' ').replace('+08:00', '');
+  const date = parseTimeValue(value);
+  if (!date) return value || '—';
+  const pad = (n) => String(n).padStart(2, '0');
+  if (state.timeMode === 'utc') {
+    return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} UTC`;
+  }
+  const local = new Date(date.getTime() + 8 * 3600 * 1000);
+  return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())} UTC+8`;
 }
 
 function table(container, headers, rows, empty = '无数据') {
@@ -132,9 +152,9 @@ function renderLimit() {
   }
   const ev = d.rate_limit_evidence || {};
   $('limit-details').innerHTML = `<dl class="kv">
-    <div><dt>首次命中（本地）</dt><dd>${esc(ep.first_seen_local)}</dd></div>
+    <div><dt>首次命中</dt><dd>${esc(shortTime(ep.first_seen_local))}</dd></div>
     <div><dt>首次命中（UTC）</dt><dd>${esc(ep.first_seen_utc)}</dd></div>
-    <div><dt>提示重置（本地）</dt><dd>${esc(ep.reset_at_local || '—')}</dd></div>
+    <div><dt>提示重置</dt><dd>${esc(ep.reset_at_local ? shortTime(ep.reset_at_local) : '—')}</dd></div>
     <div><dt>关联 session</dt><dd>${esc(ep.session_ids || '—')}</dd></div>
     <div><dt>证据位置</dt><dd>${esc(ev.source_file || '—')}${ev.line_number ? ':' + esc(ev.line_number) : ''}</dd></div>
     <div><dt>原始错误</dt><dd>${esc(ep.message || '—')}</dd></div>
@@ -249,9 +269,9 @@ function lineChart(rows, key, container) {
   }).join('');
   const labels = [0, Math.floor(rows.length / 2), rows.length - 1].map((idx) => {
     const xx = x(idx);
-    return `<text x="${xx - 32}" y="${height - 10}">${esc(rows[idx].hour_key || '')}</text>`;
+    return `<text x="${xx - 32}" y="${height - 10}">${esc(shortTime(rows[idx].hour_key || '')).slice(5, 16)}</text>`;
   }).join('');
-  const circles = rows.map((r, i) => `<circle class="chart-point" cx="${x(i)}" cy="${y(r[key])}" r="3"><title>${esc(r.hour_key)} · total ${fmtTok(r.total_tokens)} · output ${fmtInt(r.output_tokens)} · gen ${fmtInt(r.generations)}</title></circle>`).join('');
+  const circles = rows.map((r, i) => `<circle class="chart-point" cx="${x(i)}" cy="${y(r[key])}" r="3"><title>${esc(shortTime(r.hour_key))} · total ${fmtTok(r.total_tokens)} · output ${fmtInt(r.output_tokens)} · gen ${fmtInt(r.generations)}</title></circle>`).join('');
   container.innerHTML = `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="hourly token trend">
     ${ticks}<polygon class="chart-area" points="${area}"/><polyline class="chart-line" points="${points}"/>${circles}${labels}
   </svg>`;
@@ -260,7 +280,7 @@ function lineChart(rows, key, container) {
 function renderTrends() {
   lineChart(state.data.hourly_series || [], 'total_tokens', $('hourly-chart'));
   const hours = (state.data.hourly_peaks || []).slice(0, 12).map((r) => [
-    r.hour_key,
+    shortTime(r.hour_key),
     fmtTok(r.total_tokens),
     fmtFloat((r.total_tokens || 0) / 3600),
     fmtTok(r.output_tokens),
@@ -270,7 +290,7 @@ function renderTrends() {
   table($('hourly-peaks'), ['小时', 'total', 'total tok/s', '输出', '输出 tok/s', 'gen'], hours);
 
   const minutes = (state.data.minute_peaks || []).slice(0, 20).map((r) => [
-    r.minute_key,
+    shortTime(r.minute_key),
     r.project_name,
     fmtTok(r.total_tokens),
     fmtFloat(r.total_tokens_per_sec),
@@ -421,7 +441,7 @@ async function load() {
     renderMarkdown();
     const imported = state.data.latest_import?.imported_at_utc || state.data.generated_at_utc;
     status.className = 'status ok';
-    status.textContent = `已载入。最近导入：${imported}`;
+    status.textContent = `已载入。最近导入：${shortTime(imported)}`;
   } catch (error) {
     status.className = 'status error';
     status.textContent = `载入失败：${error.message}`;
@@ -441,7 +461,7 @@ async function syncData() {
     const payload = await response.json();
     if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     status.className = 'status ok';
-    status.textContent = `同步完成：新增 ${fmtInt(payload.inserted_usage_rows)} 条 generation，截止 ${payload.cutoff_inclusive_local || payload.cutoff_local}`;
+    status.textContent = `同步完成：新增 ${fmtInt(payload.inserted_usage_rows)} 条 generation，截止 ${shortTime(payload.cutoff_inclusive_local || payload.cutoff_local)}`;
     await load();
   } catch (error) {
     status.className = 'status error';
@@ -454,6 +474,11 @@ async function syncData() {
 
 $('refresh').addEventListener('click', load);
 $('sync').addEventListener('click', syncData);
+$('time-mode').addEventListener('click', () => {
+  state.timeMode = state.timeMode === 'local' ? 'utc' : 'local';
+  $('time-mode').textContent = state.timeMode === 'local' ? 'UTC' : 'UTC+8';
+  if (state.data) renderAll();
+});
 $('token-mode').addEventListener('click', () => {
   state.tokenMode = state.tokenMode === 'precise' ? 'compact' : 'precise';
   $('token-mode').textContent = state.tokenMode === 'precise' ? '示意' : '精确';
