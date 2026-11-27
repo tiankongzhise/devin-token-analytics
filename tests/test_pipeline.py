@@ -91,6 +91,15 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(first["context_input_tokens"], 220)
         self.assertEqual(first["total_tokens"], 230)
 
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sessions.db"
+            self.make_source_db(db_path)
+            incremental, _ = extract_usage_events(db_path, since_row_id=2)
+            cutoff = max(row["finished_at_epoch"] for row in events)
+            cutoff_rows, _ = extract_usage_events(db_path, cutoff_epoch=cutoff)
+        self.assertEqual([row["request_id"] for row in incremental], ["req-b"])
+        self.assertEqual(cutoff_rows, [])
+
     def test_rate_limit_extraction_reads_timestamp_reset_and_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log_dir = Path(tmp)

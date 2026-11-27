@@ -84,7 +84,12 @@ def _project_name(working_directory: str | None) -> str:
     return normalized.split("\\")[-1] or normalized
 
 
-def extract_usage_events(db_path: str | Path = DEFAULT_DB_PATH, imported_at: datetime | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def extract_usage_events(
+    db_path: str | Path = DEFAULT_DB_PATH,
+    imported_at: datetime | None = None,
+    since_row_id: int = 0,
+    cutoff_epoch: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Extract unique model generations from Devin's session database.
 
     Devin persists the same assistant generation multiple times when rendering,
@@ -108,7 +113,7 @@ def extract_usage_events(db_path: str | Path = DEFAULT_DB_PATH, imported_at: dat
           s.model AS session_model
         FROM message_nodes mn
         JOIN sessions s ON s.id = mn.session_id
-        WHERE mn.chat_message LIKE '%"metrics"%'
+        WHERE mn.chat_message LIKE '%"metrics"%' AND mn.row_id > ?
         ORDER BY mn.row_id
     """
 
@@ -117,7 +122,7 @@ def extract_usage_events(db_path: str | Path = DEFAULT_DB_PATH, imported_at: dat
     assistant_metric_rows = 0
     unparsed_rows = 0
 
-    for rec in conn.execute(query):
+    for rec in conn.execute(query, (int(since_row_id or 0),)):
         rows_scanned += 1
         try:
             message = json.loads(rec["chat_message"])
@@ -193,6 +198,8 @@ def extract_usage_events(db_path: str | Path = DEFAULT_DB_PATH, imported_at: dat
         effective_output_tps = output_tokens / generation_seconds if generation_seconds > 0 else None
         context_tokens_per_sec = context_input_tokens / generation_seconds if generation_seconds > 0 else None
         finished_epoch = utc_epoch(finished_at)
+        if cutoff_epoch is not None and finished_epoch >= cutoff_epoch:
+            continue
         working_directory = first["working_directory"]
 
         events.append(
@@ -250,6 +257,8 @@ def extract_usage_events(db_path: str | Path = DEFAULT_DB_PATH, imported_at: dat
         "formula_mismatches": formula_mismatches,
         "source_db_size": stat.st_size,
         "source_db_mtime_epoch": int(stat.st_mtime),
+        "since_row_id": int(since_row_id or 0),
+        "cutoff_epoch": cutoff_epoch,
     }
     return events, stats
 

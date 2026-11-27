@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.sqlite_path.exists():
             print(f"error: SQLite database not found: {args.sqlite_path}; run `uv run devin-tokens all` first", file=sys.stderr)
             return 2
-        serve(args.sqlite_path, args.report_path, args.web_root, args.host, args.port)
+        serve(args.db_path, args.log_dir, args.sqlite_path, args.report_path, args.web_root, args.host, args.port)
         return 0
 
     import_stats = None

@@ -16,7 +16,10 @@ import sqlite3
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .db import connect, rows as db_rows
+from .analyze import analyze_database
+from .db import connect, insert_or_ignore_rows, insert_rows, replace_analysis_data, rows as db_rows
+from .extract import build_rate_limit_episodes, extract_rate_limit_events, extract_usage_events
+from .report import write_markdown_report
 from .timeutil import UTC, iso_utc
 from .periods import compare_period
 
@@ -154,7 +157,87 @@ def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def make_handler(sqlite_path: Path, report_path: Path, web_root: Path):
+def perform_incremental_sync(
+    devin_db_path: Path,
+    log_dir: Path,
+    sqlite_path: Path,
+    report_path: Path,
+) -> dict[str, Any]:
+    """Merge newly persisted rows through the previous complete minute.
+
+    Usage extraction starts a bounded overlap behind the highest imported source
+    row so late duplicate copies do not require another full scan. Existing
+    request ids are ignored rather than overwriting the earliest persisted copy.
+    """
+    started = datetime.now(UTC)
+    cutoff_epoch = int(started.timestamp() // 60) * 60
+    conn = connect(sqlite_path)
+    try:
+        max_row = conn.execute("SELECT COALESCE(MAX(first_row_id),0) FROM usage_events").fetchone()[0]
+    finally:
+        conn.close()
+    since_row_id = max(0, int(max_row or 0) - 5000)
+    usage_rows, stats = extract_usage_events(
+        devin_db_path,
+        imported_at=started,
+        since_row_id=since_row_id,
+        cutoff_epoch=cutoff_epoch,
+    )
+    rate_rows = [
+        row for row in extract_rate_limit_events(log_dir)
+        if int(row.get("timestamp_epoch") or 0) < cutoff_epoch
+    ]
+
+    conn = connect(sqlite_path)
+    try:
+        with conn:
+            inserted_usage = insert_or_ignore_rows(conn, "usage_events", usage_rows)
+            inserted_rate = insert_or_ignore_rows(conn, "rate_limit_events", rate_rows)
+            all_rate_rows = db_rows(conn, "SELECT * FROM rate_limit_events ORDER BY timestamp_epoch")
+            episodes = build_rate_limit_episodes(all_rate_rows)
+            conn.execute("DELETE FROM rate_limit_episodes")
+            insert_rows(conn, "rate_limit_episodes", episodes)
+            import_run = {
+                "imported_at_utc": iso_utc(started),
+                "source_db_path": str(devin_db_path),
+                "source_db_size": stats.get("source_db_size"),
+                "source_db_mtime_epoch": stats.get("source_db_mtime_epoch"),
+                "log_dir": str(log_dir),
+                "usage_rows_seen": stats.get("assistant_metric_rows", 0),
+                "unique_generations": stats.get("unique_generations", 0),
+                "duplicate_rows_removed": stats.get("duplicate_rows_removed", 0),
+                "rate_limit_rows": len(rate_rows),
+                "usage_conflicts": stats.get("usage_conflicts", 0),
+                "min_finished_at_utc": usage_rows[0]["finished_at_utc"] if usage_rows else None,
+                "max_finished_at_utc": usage_rows[-1]["finished_at_utc"] if usage_rows else None,
+                "notes": (
+                    f"incremental_sync=1; since_row_id={since_row_id}; cutoff_epoch={cutoff_epoch}; "
+                    f"inserted_usage={inserted_usage}; inserted_rate_events={inserted_rate}; "
+                    "cutoff=previous complete minute"
+                ),
+            }
+            insert_rows(conn, "import_runs", [import_run])
+        tables, context = analyze_database(conn)
+        replace_analysis_data(conn, tables)
+        write_markdown_report(conn, report_path, context, {**stats, **import_run, "assistant_metric_rows": stats.get("assistant_metric_rows", 0)})
+        total_usage = conn.execute("SELECT count(*) FROM usage_events").fetchone()[0]
+        return {
+            "ok": True,
+            "cutoff_epoch": cutoff_epoch,
+            "cutoff_local": datetime.fromtimestamp(cutoff_epoch).astimezone().isoformat(timespec="seconds"),
+            "cutoff_inclusive_local": datetime.fromtimestamp(cutoff_epoch - 1).astimezone().isoformat(timespec="seconds"),
+            "since_row_id": since_row_id,
+            "batch_unique_generations": stats.get("unique_generations", 0),
+            "inserted_usage_rows": inserted_usage,
+            "inserted_rate_limit_rows": inserted_rate,
+            "episodes": len(episodes),
+            "total_usage_events": total_usage,
+        }
+    finally:
+        conn.close()
+
+
+def make_handler(devin_db_path: Path, log_dir: Path, sqlite_path: Path, report_path: Path, web_root: Path):
     class DashboardHandler(BaseHTTPRequestHandler):
         server_version = "DevinTokenAnalytics/0.1"
 
@@ -213,6 +296,17 @@ def make_handler(sqlite_path: Path, report_path: Path, web_root: Path):
             except (OSError, sqlite3.Error) as exc:
                 _json_response(self, {"error": str(exc)}, 500)
 
+        def do_POST(self) -> None:  # noqa: N802 - stdlib API
+            path = unquote(urlparse(self.path).path)
+            if path != "/api/sync":
+                _json_response(self, {"error": "not found"}, 404)
+                return
+            try:
+                result = perform_incremental_sync(devin_db_path, log_dir, sqlite_path, report_path)
+                _json_response(self, result)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                _json_response(self, {"ok": False, "error": str(exc)}, 500)
+
         def _serve_static(self, relative: str) -> None:
             safe_parts = [part for part in relative.split("/") if part not in {"", ".", ".."}]
             target = web_root.joinpath(*safe_parts).resolve()
@@ -233,12 +327,12 @@ def make_handler(sqlite_path: Path, report_path: Path, web_root: Path):
     return DashboardHandler
 
 
-def serve(sqlite_path: Path, report_path: Path, web_root: Path, host: str, port: int) -> None:
+def serve(devin_db_path: Path, log_dir: Path, sqlite_path: Path, report_path: Path, web_root: Path, host: str, port: int) -> None:
     if not sqlite_path.exists():
         raise FileNotFoundError(f"SQLite database not found: {sqlite_path}")
     if not web_root.exists():
         raise FileNotFoundError(f"Web root not found: {web_root}")
-    handler = make_handler(sqlite_path, report_path, web_root)
+    handler = make_handler(devin_db_path, log_dir, sqlite_path, report_path, web_root)
     server = ThreadingHTTPServer((host, port), handler)
     url_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
     print(f"WebUI listening on http://{url_host}:{server.server_port}/", flush=True)

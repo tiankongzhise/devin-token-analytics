@@ -54,7 +54,7 @@ uv run python scripts/devin_tokens.py all
 uv run devin-tokens serve
 ```
 
-默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 周期分析 / 限流分析”三个页面。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。
+默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 周期分析 / 限流分析”三个页面；“同步数据”按钮会增量合并源数据库中截至上一完整分钟的 generation，并重算聚合与报告。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。
 
 ## 测试与验证
 

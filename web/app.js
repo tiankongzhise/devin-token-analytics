@@ -363,7 +363,7 @@ async function loadPeriodAnalysis() {
   $('period-current').innerHTML = [
     card('所选周期', key, cur.period_start_local ? `${cur.period_start_local} → ${cur.period_end_local}` : ''),
     card('total tokens', fmtTok(cur.total_tokens), `${fmtInt(cur.generations)} generations`),
-    card('上下文输入', fmtTok(cur.context_input_tokens), `缓存读 ${fmtTok(cur.cache_read_tokens)}`),
+    card('上下文输入', fmtTok(cur.context_input_tokens), `缓存读 ${fmtTok(cur.cache_read_tokens)} · 缓存率 ${fmtShare(cur.cache_read_share)}`),
     card('输出', fmtTok(cur.output_tokens), `缓存写(已报) ${fmtTok(cur.cache_creation_tokens)}`),
   ].join('');
   const rows = (payload.comparisons || []).map((c) => {
@@ -428,7 +428,32 @@ async function load() {
   }
 }
 
+
+async function syncData() {
+  const button = $('sync');
+  const status = $('status');
+  button.disabled = true;
+  button.textContent = '同步中…';
+  status.className = 'status';
+  status.textContent = '正在增量同步到上一完整分钟…';
+  try {
+    const response = await fetch('/api/sync', {method:'POST'});
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    status.className = 'status ok';
+    status.textContent = `同步完成：新增 ${fmtInt(payload.inserted_usage_rows)} 条 generation，截止 ${payload.cutoff_inclusive_local || payload.cutoff_local}`;
+    await load();
+  } catch (error) {
+    status.className = 'status error';
+    status.textContent = `同步失败：${error.message}`;
+  } finally {
+    button.disabled = false;
+    button.textContent = '同步数据';
+  }
+}
+
 $('refresh').addEventListener('click', load);
+$('sync').addEventListener('click', syncData);
 $('token-mode').addEventListener('click', () => {
   state.tokenMode = state.tokenMode === 'precise' ? 'compact' : 'precise';
   $('token-mode').textContent = state.tokenMode === 'precise' ? '示意' : '精确';

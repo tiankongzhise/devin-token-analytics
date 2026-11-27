@@ -377,6 +377,21 @@ def insert_rows(conn: sqlite3.Connection, table: str, rows: Iterable[Mapping[str
     return len(values)
 
 
+def insert_or_ignore_rows(conn: sqlite3.Connection, table: str, rows: Iterable[Mapping[str, Any]]) -> int:
+    rows = list(rows)
+    if not rows:
+        return 0
+    schema = TABLE_SCHEMAS[table]
+    columns = [name for name, _ in schema if name != "id"]
+    names = ", ".join(f'"{c}"' for c in columns)
+    placeholders = ", ".join("?" for _ in columns)
+    sql = f'INSERT OR IGNORE INTO "{table}" ({names}) VALUES ({placeholders})'
+    values = [tuple(row.get(c) for c in columns) for row in rows]
+    before = conn.total_changes
+    conn.executemany(sql, values)
+    return conn.total_changes - before
+
+
 def replace_import_data(
     conn: sqlite3.Connection,
     usage_rows: list[Mapping[str, Any]],
