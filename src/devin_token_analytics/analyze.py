@@ -629,6 +629,57 @@ def build_rate_limit_recovery(
                     "estimated_recovery_total_tokens_per_hour": per_hour("total_tokens"),
                 }
             )
+
+    # Sliding smoothing: aggregate up to the current and previous two recovery
+    # pairs. Longer windows naturally receive more weight because token totals
+    # and hours are summed before dividing, reducing noise from very short windows.
+    by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in output:
+        by_scope[row["model_scope"]].append(row)
+    for rows in by_scope.values():
+        rows.sort(key=lambda row: _int(row.get("second_hit_epoch")))
+        for index, row in enumerate(rows):
+            window = rows[max(0, index - 2):index + 1]
+            hours = sum(max(0.0, (_num(item.get("second_hit_epoch")) - _num(item.get("first_reset_epoch"))) / 3600.0) for item in window if item.get("first_reset_epoch") is not None)
+            row["smoothing_pair_count"] = len(window)
+            row["smoothing_hours"] = _round(hours)
+            row["smoothing_method"] = "trailing_sum_max_3_pairs"
+            row["smoothed_recovery_total_tokens_per_hour"] = (
+                _round(sum(_num(item.get("window_total_tokens")) for item in window) / hours) if hours else None
+            )
+            row["smoothed_recovery_output_tokens_per_hour"] = (
+                _round(sum(_num(item.get("window_output_tokens")) for item in window) / hours) if hours else None
+            )
+    return output
+
+
+def build_rate_limit_windows(events: list[dict[str, Any]], episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Measure rolling-24h and natural-calendar-day usage at each limit hit."""
+    output=[]
+    for ep in sorted(episodes, key=lambda row:_int(row.get('first_seen_epoch'))):
+        hit=_int(ep.get('first_seen_epoch'))
+        rolling=aggregate_events(filter_events(events,hit-86400,hit+1))
+        day=epoch_to_local(hit).date()
+        day_start=local_day_start_epoch(day)
+        calendar=aggregate_events(filter_events(events,day_start,hit+1))
+        reset_epoch=ep.get('reset_at_epoch')
+        reset_minute=epoch_to_local(_int(reset_epoch)).minute if reset_epoch else None
+        row={
+            'episode_id':ep.get('episode_id'),'hit_utc':ep.get('first_seen_utc'),
+            'hit_epoch':hit,'hit_local':ep.get('first_seen_local'),
+            'reset_minute_of_hour':reset_minute,
+        }
+        for prefix,metrics in (('rolling24',rolling),('calendar_day',calendar)):
+            row.update({
+                f'{prefix}_generations':metrics['generations'],
+                f'{prefix}_input_tokens':metrics['input_tokens'],
+                f'{prefix}_output_tokens':metrics['output_tokens'],
+                f'{prefix}_cache_read_tokens':metrics['cache_read_tokens'],
+                f'{prefix}_cache_creation_tokens':metrics['cache_creation_tokens'],
+                f'{prefix}_context_input_tokens':metrics['context_input_tokens'],
+                f'{prefix}_total_tokens':metrics['total_tokens'],
+            })
+        output.append(row)
     return output
 
 
@@ -654,6 +705,7 @@ def analyze_database(conn: sqlite3.Connection) -> tuple[dict[str, list[dict[str,
         "usage_project_minute": build_bucket_usage(events, 60, by_project=True),
         "period_comparisons": build_period_comparisons(daily, weekly, monthly),
         "rate_limit_recovery": build_rate_limit_recovery(events, episodes),
+        "rate_limit_windows": build_rate_limit_windows(events, episodes),
     }
     context["scopes"] = scopes
     return analysis_tables, context

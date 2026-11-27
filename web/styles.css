@@ -166,3 +166,4 @@ svg text { fill: #9fb0c7; font-size: 11px; }
   .kv { grid-template-columns: 1fr; }
   .bar-row { grid-template-columns: 7rem 1fr 5.5rem; }
 }
+.tabs{display:flex;gap:.4rem}.tab{background:var(--panel-2);border-color:var(--border);box-shadow:none;color:var(--muted)}.tab.active{background:linear-gradient(180deg,#377fd4,#2866ad);color:white}.hidden{display:none!important}.selectors{display:flex;gap:1rem;margin-bottom:.9rem;flex-wrap:wrap}.selectors label{color:var(--muted);font-size:.88rem}.selectors select{margin-left:.4rem;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:.45rem;padding:.42rem}.period-cards{grid-template-columns:repeat(4,minmax(0,1fr));margin-top:.5rem}

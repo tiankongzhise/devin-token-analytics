@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from devin_token_analytics.analyze import aggregate_events, build_period_comparisons, build_period_usage, build_rate_limit_recovery
 from devin_token_analytics.extract import extract_rate_limit_events, extract_usage_events
 from devin_token_analytics.timeutil import parse_iso_utc
+from devin_token_analytics.periods import reference_specs, shift_months_clamped
 
 
 def assistant_message(request_id: str, output: int = 10, input_tokens: int = 20) -> str:
@@ -227,6 +228,18 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(swe_row["window_total_tokens"], 1200)
         self.assertAlmostEqual(all_row["estimated_recovery_total_tokens_per_hour"], 6000)
         self.assertAlmostEqual(swe_row["estimated_recovery_total_tokens_per_hour"], 3600)
+        self.assertAlmostEqual(all_row["smoothed_recovery_total_tokens_per_hour"], 6000)
+        self.assertEqual(all_row["smoothing_pair_count"], 1)
+
+
+    def test_month_end_reference_falls_back_to_last_day_with_note(self) -> None:
+        shifted, adjusted = shift_months_clamped(__import__('datetime').date(2026, 3, 31), -1)
+        self.assertEqual(shifted.isoformat(), '2026-02-28')
+        self.assertTrue(adjusted)
+        specs = reference_specs('daily', '2026-03-31')
+        month = next(row for row in specs if row['kind'] == 'month_ago')
+        self.assertEqual(month['key'], '2026-02-28')
+        self.assertIn('上月无该日数', month['note'])
 
     def test_parse_nanosecond_timestamp(self) -> None:
         parsed = parse_iso_utc("2026-11-27T12:19:24.397937100Z")

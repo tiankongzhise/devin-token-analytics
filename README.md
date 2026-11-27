@@ -7,7 +7,10 @@
 - 普通输入/写入、输出、缓存读取、缓存写入（已上报部分）；
 - 项目、模型、session、小时、分钟与项目分钟速率分布；
 - 日/周/月汇总及环比、周同比、年同比字段；
-- 相邻两次 free model 限额之间的时间间隔、reset 后 token 消耗与等效恢复速率。
+- 相邻两次 free model 限额之间的时间间隔、reset 后 token 消耗、单窗口与滑动平滑等效恢复速率；
+- 限额命中时的 24h 滑动窗口与自然日累计对照，用于评估可能的上限口径；
+- WebUI 中按日/周/月选择具体周期，并查看对应环比、上周/上月/去年同期；
+- WebUI token 精确/示意显示切换（示意：K/m/b）。
 
 ## 隐私边界
 
@@ -51,7 +54,7 @@ uv run python scripts/devin_tokens.py all
 uv run devin-tokens serve
 ```
 
-默认地址是 <http://127.0.0.1:8765/>。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。
+默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 周期分析 / 限流分析”三个页面。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。
 
 ## 测试与验证
 
@@ -84,7 +87,8 @@ uv run devin-tokens all \
 | `usage_daily` / `usage_weekly` / `usage_monthly` | 零填充日/周/月汇总 |
 | `usage_hourly` / `usage_minute` / `usage_project_minute` | 小时、分钟、项目分钟速率序列 |
 | `period_comparisons` | 日/周/月环比、周同比、年同比字段 |
-| `rate_limit_recovery` | 相邻限额间隔、reset 后消耗与等效恢复速率 |
+| `rate_limit_recovery` | 相邻限额间隔、reset 后消耗、单窗口/平滑恢复速率 |
+| `rate_limit_windows` | 每次限额命中时的滚动24h与自然日累计对照 |
 | `import_runs` | 导入审计与数据质量统计 |
 
 ## Token 口径
@@ -94,4 +98,4 @@ context_input_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
 total_tokens         = context_input_tokens + output_tokens
 ```
 
-`total_tokens` 是模型侧总处理量，不是厂商账单口径；免费限额可能使用服务端未暴露的权重、窗口或模型分组。速率桶按 generation 完成时间归因，分钟/小时 `tok/s` 是桶内 token 数除以桶秒数。`rate_limit_recovery` 的“估算恢复 total/h”是 reset 后完成 generation 消耗除以实际可运行小时数的观察折算值，不是官方配额恢复速率。
+`total_tokens` 是模型侧总处理量，不是厂商账单口径；免费限额可能使用服务端未暴露的权重、窗口或模型分组。速率桶按 generation 完成时间归因，分钟/小时 `tok/s` 是桶内 token 数除以桶秒数。`rate_limit_recovery` 的“估算恢复 total/h”是 reset 后完成 generation 消耗除以实际可运行小时数的观察折算值，不是官方配额恢复速率。周期分析中的“上月同期”对不存在日数会回退到上月最后一日并明确备注；超出本地导入范围的参考周期不会按 0 计算。

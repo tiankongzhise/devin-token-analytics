@@ -14,10 +14,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sqlite3
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .db import connect, rows as db_rows
 from .timeutil import UTC, iso_utc
+from .periods import compare_period
 
 
 def _json_response(handler: BaseHTTPRequestHandler, payload: Any, status: int = 200) -> None:
@@ -80,6 +81,7 @@ def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
             (target_episode.get("first_seen_epoch"),),
         )
     recovery = db_rows(conn, "SELECT * FROM rate_limit_recovery ORDER BY first_hit_epoch, model_scope")
+    limit_windows = db_rows(conn, "SELECT * FROM rate_limit_windows ORDER BY hit_epoch")
 
     if trailing_start is None:
         hourly_peaks = []
@@ -135,6 +137,7 @@ def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
         "rate_limit_episode": target_episode,
         "rate_limit_episodes": episodes,
         "rate_limit_recovery": recovery,
+        "rate_limit_windows": limit_windows,
         "rate_limit_evidence": evidence[0] if evidence else None,
         "scopes": scopes,
         "projects": projects,
@@ -166,6 +169,21 @@ def make_handler(sqlite_path: Path, report_path: Path, web_root: Path):
                     conn = connect(sqlite_path)
                     try:
                         _json_response(self, _query_dashboard(conn))
+                    finally:
+                        conn.close()
+                    return
+                if path == "/api/period-analysis":
+                    query = parse_qs(urlparse(self.path).query)
+                    period_type = query.get("type", ["daily"])[0]
+                    key = query.get("key", [""])[0]
+                    table = {"daily": "usage_daily", "weekly": "usage_weekly", "monthly": "usage_monthly"}.get(period_type)
+                    if not table or not key:
+                        _json_response(self, {"error": "type must be daily/weekly/monthly and key is required"}, 400)
+                        return
+                    conn = connect(sqlite_path)
+                    try:
+                        period_rows = db_rows(conn, f"SELECT * FROM {table} ORDER BY period_key")
+                        _json_response(self, compare_period(period_rows, period_type, key))
                     finally:
                         conn.close()
                     return

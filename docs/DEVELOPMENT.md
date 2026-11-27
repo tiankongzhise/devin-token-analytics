@@ -51,5 +51,5 @@ uv run python -m compileall -q src scripts tests
 已在 2026-11-27/28 跑通：
 
 - `uv run devin-tokens all`
-- `uv run python -m unittest discover -s tests -v`（6 tests OK）
+- `uv run python -m unittest discover -s tests -v`（7 tests OK）
 - `uv run python -m compileall -q src scripts tests`

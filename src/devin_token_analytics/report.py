@@ -78,6 +78,7 @@ def write_markdown_report(
     comparisons = db_rows(conn, "SELECT * FROM period_comparisons ORDER BY period_type, period_key")
     episodes = db_rows(conn, "SELECT * FROM rate_limit_episodes ORDER BY first_seen_epoch")
     recovery = db_rows(conn, "SELECT * FROM rate_limit_recovery ORDER BY first_hit_epoch, model_scope")
+    limit_windows = db_rows(conn, "SELECT * FROM rate_limit_windows ORDER BY hit_epoch")
 
     target = context.get("target_episode") or (episodes[-1] if episodes else None)
     limit_epoch = context.get("limit_epoch")
@@ -212,6 +213,8 @@ def write_markdown_report(
                     fmt_int(row["window_total_tokens"]),
                     fmt_int(row["hit_window_total_tokens"]),
                     fmt_float(row.get("estimated_recovery_total_tokens_per_hour"), 0),
+                    fmt_float(row.get("smoothed_recovery_total_tokens_per_hour"), 0),
+                    fmt_int(row.get("smoothing_pair_count")),
                     fmt_float(row.get("estimated_recovery_output_tokens_per_hour"), 0),
                 ]
             )
@@ -219,12 +222,25 @@ def write_markdown_report(
         lines.append("")
         lines.append(
             md_table(
-                ["模型口径", "gen", "输入", "输出", "缓存读", "缓存写(已报)", "上下文输入", "reset后 total", "两次命中窗口 total", "估算恢复 total/h", "输出/h"],
+                ["模型口径", "gen", "输入", "输出", "缓存读", "缓存写(已报)", "上下文输入", "reset后 total", "两次命中窗口 total", "单窗口 total/h", "平滑 total/h", "平滑窗口数", "输出/h"],
                 token_rows,
             )
         )
         lines.append("")
-        lines.append("解释：`reset后 total` 统计 `[首次 reset, 第二次命中)` 内完成的 generation；`两次命中窗口 total` 统计 `[首次命中, 第二次命中)`，便于回答“两次限额之间消耗多少”。`估算恢复 total/h = reset后 total ÷ reset后可运行小时数`，它是按观察到的耗尽速度折算的**等效可持续速率**，不是厂商公布的真实配额恢复速率。")
+        lines.append("解释：`reset后 total` 统计 `[首次 reset, 第二次命中)` 内完成的 generation；`两次命中窗口 total` 统计 `[首次命中, 第二次命中)`，便于回答“两次限额之间消耗多少”。`单窗口 total/h = reset后 total ÷ reset后可运行小时数`；`平滑 total/h` 最多合并当前及前两个恢复窗口，用总 tokens ÷ 总可运行小时，降低单个短窗口噪声。它们都是观察折算值，不是厂商公布的真实配额恢复速率。")
+        if limit_windows:
+            lines.append("")
+            lines.append("### 限额命中时的 24h 滑动窗口与自然日对照")
+            lines.append("")
+            window_rows=[]
+            for row in limit_windows:
+                window_rows.append([
+                    row['hit_local'],fmt_int(row['rolling24_total_tokens']),fmt_int(row['rolling24_context_input_tokens']),fmt_int(row['rolling24_output_tokens']),fmt_int(row['calendar_day_total_tokens']),fmt_int(row['calendar_day_context_input_tokens']),fmt_int(row['calendar_day_output_tokens'])
+                ])
+            lines.append(md_table(['命中时间','滚动24h total','滚动24h上下文','滚动24h输出','自然日 total','自然日上下文','自然日输出'],window_rows))
+            if len(limit_windows)>=2 and limit_windows[-1]['rolling24_total_tokens'] < limit_windows[0]['rolling24_total_tokens']:
+                lines.append("")
+                lines.append("观察：第二次命中时的滚动 24h total 低于第一次命中时，却仍触发限额。因此“固定按原始 total tokens 的 24h 滑动上限”与现有证据不一致；服务端可能使用隐藏权重、请求数或更短窗口。reset 时间未对齐自然日午夜，也不支持纯自然日零点重置假设。")
     else:
         lines.append("当前只发现一个限额 episode，尚不能计算两次限额间隔与恢复速率。")
     lines.append("")
@@ -518,7 +534,8 @@ def write_markdown_report(
                 ["usage_daily / usage_weekly / usage_monthly", "零填充的日/周/月汇总"],
                 ["usage_hourly / usage_minute / usage_project_minute", "小时、分钟、项目分钟速率序列"],
                 ["period_comparisons", "日/周/月环比、周同比与年同比字段"],
-                ["rate_limit_recovery", "相邻两次限额的间隔、reset后消耗与等效恢复速率"],
+                ["rate_limit_recovery", "相邻两次限额的间隔、reset后消耗、单窗口/滑动平滑恢复速率"],
+                ["rate_limit_windows", "每次限额命中时的滚动24h与自然日累计对照"],
                 ["import_runs", "每次导入的行数、去重、数据质量与源文件元数据"],
             ],
         )

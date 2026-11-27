@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable, Mapping, Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 USAGE_EVENT_SCHEMA = [
     ("request_id", "TEXT PRIMARY KEY"),
@@ -120,6 +120,33 @@ RATE_LIMIT_RECOVERY_SCHEMA = [
     ("estimated_recovery_cache_creation_tokens_per_hour", "REAL"),
     ("estimated_recovery_context_input_tokens_per_hour", "REAL"),
     ("estimated_recovery_total_tokens_per_hour", "REAL"),
+    ("smoothed_recovery_total_tokens_per_hour", "REAL"),
+    ("smoothed_recovery_output_tokens_per_hour", "REAL"),
+    ("smoothing_pair_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("smoothing_hours", "REAL"),
+    ("smoothing_method", "TEXT"),
+]
+
+RATE_LIMIT_WINDOW_SCHEMA = [
+    ("episode_id", "TEXT PRIMARY KEY"),
+    ("hit_utc", "TEXT NOT NULL"),
+    ("hit_epoch", "INTEGER NOT NULL"),
+    ("hit_local", "TEXT NOT NULL"),
+    ("rolling24_generations", "INTEGER NOT NULL DEFAULT 0"),
+    ("rolling24_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("rolling24_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("rolling24_cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("rolling24_cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("rolling24_context_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("rolling24_total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("calendar_day_generations", "INTEGER NOT NULL DEFAULT 0"),
+    ("calendar_day_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("calendar_day_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("calendar_day_cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("calendar_day_cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("calendar_day_context_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("calendar_day_total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("reset_minute_of_hour", "INTEGER"),
 ]
 
 IMPORT_RUN_SCHEMA = [
@@ -272,6 +299,7 @@ TABLE_SCHEMAS = {
     "rate_limit_events": RATE_LIMIT_EVENT_SCHEMA,
     "rate_limit_episodes": RATE_LIMIT_EPISODE_SCHEMA,
     "rate_limit_recovery": RATE_LIMIT_RECOVERY_SCHEMA,
+    "rate_limit_windows": RATE_LIMIT_WINDOW_SCHEMA,
     "import_runs": IMPORT_RUN_SCHEMA,
     "summary_scopes": SUMMARY_SCOPE_SCHEMA,
     "summary_project": SUMMARY_PROJECT_SCHEMA,
@@ -300,6 +328,7 @@ ANALYSIS_TABLES = [
     "usage_project_minute",
     "period_comparisons",
     "rate_limit_recovery",
+    "rate_limit_windows",
 ]
 
 
