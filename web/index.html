@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Devin Token 用量分析</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Devin Token 用量分析</h1>
+      <p class="subtitle">SQLite 驱动的本地报告 · 不导出对话内容</p>
+    </div>
+    <div class="actions">
+      <button id="refresh">刷新</button>
+      <a class="button secondary" href="/report.md" target="_blank" rel="noopener">Markdown 报告</a>
+    </div>
+  </header>
+
+  <main>
+    <div id="status" class="status">正在载入 dashboard…</div>
+
+    <section class="cards" id="kpis"></section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <h2>Free model rate limit</h2>
+        <span class="hint">首次命中、reset 与证据</span>
+      </div>
+      <div id="limit-details"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <h2>两次限额间隔与恢复估算</h2>
+        <span class="hint">reset 后消耗 / 等效每小时恢复</span>
+      </div>
+      <div class="table-wrap" id="recovery-intervals"></div>
+      <div class="table-wrap" id="recovery-tokens"></div>
+      <p class="muted">估算恢复速率是观察值折算，不是官方配额恢复速率；缓存写对 SWE 系列通常未上报。</p>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <h2>核心口径</h2>
+        <span class="hint">今天截至 limit / 最近 24h / 全量历史</span>
+      </div>
+      <div class="table-wrap" id="scope-table"></div>
+    </section>
+
+    <section class="grid two">
+      <div class="panel">
+        <div class="panel-title"><h2>项目分布</h2><span class="hint">限额前 24h</span></div>
+        <div id="project-bars"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-title"><h2>输入/输出组成</h2><span class="hint">限额前 24h，全部模型</span></div>
+        <div id="composition"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title"><h2>项目明细</h2><span class="hint">含速率与峰值分钟</span></div>
+      <div class="table-wrap" id="project-table"></div>
+    </section>
+
+    <section class="grid two">
+      <div class="panel">
+        <div class="panel-title"><h2>模型分布</h2></div>
+        <div class="table-wrap" id="model-table"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-title"><h2>Session Top</h2></div>
+        <div class="table-wrap" id="session-table"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">
+        <h2>小时趋势</h2>
+        <span class="hint">total tokens；鼠标悬停查看数值</span>
+      </div>
+      <div id="hourly-chart" class="chart"></div>
+      <div class="table-wrap" id="hourly-peaks"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title"><h2>最高负载分钟</h2><span class="hint">项目分钟聚合，限额前 24h</span></div>
+      <div class="table-wrap" id="minute-peaks"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title"><h2>日 / 周 / 月与同环比</h2></div>
+      <div class="table-wrap" id="daily-table"></div>
+      <div class="table-wrap" id="weekly-table"></div>
+      <div class="table-wrap" id="monthly-table"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title"><h2>Markdown 原文</h2><span class="hint">只读预览</span></div>
+      <pre id="markdown" class="markdown">正在载入…</pre>
+    </section>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,417 @@
+"""Extract privacy-preserving token usage facts from local Devin data.
+
+The extractor deliberately ignores message content, prompts, tool input/output and
+session titles. It only persists per-generation metrics and rate-limit events.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from datetime import datetime, timedelta
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import tempfile
+from typing import Any, Iterable
+
+from .timeutil import UTC, iso_local, iso_utc, parse_iso_utc, utc_epoch
+
+USAGE_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+    "context_input_tokens",
+)
+
+DEFAULT_DB_PATH = Path.home() / "AppData" / "Roaming" / "Devin" / "cli" / "sessions.db"
+DEFAULT_LOG_DIR = Path.home() / "AppData" / "Roaming" / "Devin" / "cli" / "logs"
+
+
+def _sqlite_uri(path: Path) -> str:
+    return path.resolve().as_uri() + "?mode=ro"
+
+
+def connect_source_readonly(path: Path) -> sqlite3.Connection:
+    """Open the live database read-only, falling back to a temporary snapshot.
+
+    Devin keeps its database in WAL mode. A direct read-only connection normally
+    works, but the snapshot fallback avoids interfering with the running app if
+    SQLite cannot attach the live WAL shared-memory file.
+    """
+    try:
+        conn = sqlite3.connect(_sqlite_uri(path), uri=True)
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        return conn
+    except sqlite3.Error:
+        tmpdir = tempfile.mkdtemp(prefix="devin-token-db-")
+        snapshot = Path(tmpdir) / "sessions.db"
+        shutil.copy2(path, snapshot)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.exists():
+                shutil.copy2(sidecar, Path(str(snapshot) + suffix))
+        return sqlite3.connect(str(snapshot))
+
+
+def _int_or_zero(value: Any) -> int:
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _project_name(working_directory: str | None) -> str:
+    if not working_directory:
+        return "(unknown)"
+    normalized = working_directory.replace("/", "\\").rstrip("\\")
+    return normalized.split("\\")[-1] or normalized
+
+
+def extract_usage_events(db_path: str | Path = DEFAULT_DB_PATH, imported_at: datetime | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Extract unique model generations from Devin's session database.
+
+    Devin persists the same assistant generation multiple times when rendering,
+    branching or rebuilding a conversation tree. The API request id is stable in
+    those copies, so rows are deduplicated globally by request id. The earliest
+    persisted row is retained as the best approximation of the original event.
+    """
+    db_path = Path(db_path)
+    imported_at = imported_at or datetime.now(UTC)
+    conn = connect_source_readonly(db_path)
+    conn.row_factory = sqlite3.Row
+
+    query = """
+        SELECT
+          mn.row_id,
+          mn.session_id,
+          mn.node_id,
+          mn.created_at,
+          mn.chat_message,
+          s.working_directory,
+          s.model AS session_model
+        FROM message_nodes mn
+        JOIN sessions s ON s.id = mn.session_id
+        WHERE mn.chat_message LIKE '%"metrics"%'
+        ORDER BY mn.row_id
+    """
+
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    rows_scanned = 0
+    assistant_metric_rows = 0
+    unparsed_rows = 0
+
+    for rec in conn.execute(query):
+        rows_scanned += 1
+        try:
+            message = json.loads(rec["chat_message"])
+        except (json.JSONDecodeError, TypeError):
+            unparsed_rows += 1
+            continue
+        metadata = message.get("metadata") or {}
+        metrics = metadata.get("metrics") or {}
+        if message.get("role") != "assistant" or not metrics:
+            continue
+        assistant_metric_rows += 1
+        request_id = metadata.get("request_id") or message.get("message_id") or f"row-{rec['row_id']}"
+        groups[str(request_id)].append(
+            {
+                "row_id": rec["row_id"],
+                "node_id": rec["node_id"],
+                "created_at": int(rec["created_at"] or 0),
+                "message": message,
+                "metadata": metadata,
+                "metrics": metrics,
+                "session_id": rec["session_id"],
+                "working_directory": rec["working_directory"] or "",
+                "session_model": rec["session_model"] or "",
+            }
+        )
+
+    conn.close()
+
+    events: list[dict[str, Any]] = []
+    usage_conflicts = 0
+    missing_started = 0
+    formula_mismatches = 0
+
+    for request_id, copies in groups.items():
+        copies.sort(key=lambda item: (item["created_at"], item["row_id"]))
+        first = copies[0]
+        metrics = first["metrics"]
+        metadata = first["metadata"]
+        message = first["message"]
+
+        usage_signatures = {
+            tuple((copy["metrics"].get(key) or 0) for key in USAGE_KEYS) for copy in copies
+        }
+        usage_conflict = int(len(usage_signatures) > 1)
+        usage_conflicts += usage_conflict
+
+        total_time_ms = _float_or_none(metrics.get("total_time_ms"))
+        started_at = parse_iso_utc(metadata.get("started_generation_at"))
+        row_created = datetime.fromtimestamp(first["created_at"], UTC)
+        metadata_created = parse_iso_utc(metadata.get("created_at"))
+        if started_at is None and total_time_ms is not None:
+            started_at = (metadata_created or row_created) - timedelta(milliseconds=total_time_ms)
+        if started_at is None:
+            missing_started += 1
+            started_at = metadata_created or row_created
+        if total_time_ms is not None:
+            finished_at = started_at + timedelta(milliseconds=total_time_ms)
+        else:
+            finished_at = metadata_created or row_created
+        # The row timestamp is authoritative if malformed metadata produces an impossible date.
+        if finished_at.year < 2020 or finished_at > datetime.now(UTC) + timedelta(days=1):
+            finished_at = row_created
+
+        input_tokens = _int_or_zero(metrics.get("input_tokens"))
+        output_tokens = _int_or_zero(metrics.get("output_tokens"))
+        cache_read_tokens = _int_or_zero(metrics.get("cache_read_tokens"))
+        cache_creation_tokens = _int_or_zero(metrics.get("cache_creation_tokens"))
+        context_input_tokens = _int_or_zero(metrics.get("context_input_tokens"))
+        if context_input_tokens != input_tokens + cache_read_tokens + cache_creation_tokens:
+            formula_mismatches += 1
+        total_tokens = context_input_tokens + output_tokens
+        generation_seconds = (total_time_ms or 0.0) / 1000.0
+        effective_output_tps = output_tokens / generation_seconds if generation_seconds > 0 else None
+        context_tokens_per_sec = context_input_tokens / generation_seconds if generation_seconds > 0 else None
+        finished_epoch = utc_epoch(finished_at)
+        working_directory = first["working_directory"]
+
+        events.append(
+            {
+                "request_id": request_id,
+                "message_id": str(message.get("message_id") or ""),
+                "session_id": first["session_id"],
+                "project_name": _project_name(working_directory),
+                "working_directory": working_directory,
+                "session_model": first["session_model"] or None,
+                "generation_model": metadata.get("generation_model") or "(missing)",
+                "finish_reason": metadata.get("finish_reason"),
+                "started_at_utc": iso_utc(started_at),
+                "finished_at_utc": iso_utc(finished_at),
+                "finished_at_local": iso_local(finished_at),
+                "finished_at_epoch": finished_epoch,
+                "event_date_local": iso_local(finished_at)[:10],
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "cache_creation_tokens": cache_creation_tokens,
+                "context_input_tokens": context_input_tokens,
+                "total_tokens": total_tokens,
+                "input_reported": int(metrics.get("input_tokens") is not None),
+                "output_reported": int(metrics.get("output_tokens") is not None),
+                "cache_read_reported": int(metrics.get("cache_read_tokens") is not None),
+                "cache_creation_reported": int(metrics.get("cache_creation_tokens") is not None),
+                "context_input_reported": int(metrics.get("context_input_tokens") is not None),
+                "ttft_ms": _float_or_none(metrics.get("ttft_ms")),
+                "total_time_ms": total_time_ms,
+                "tpot_ms": _float_or_none(metrics.get("tpot_ms")),
+                "reported_tokens_per_sec": _float_or_none(metrics.get("tokens_per_sec")),
+                "effective_output_tps": effective_output_tps,
+                "context_tokens_per_sec": context_tokens_per_sec,
+                "cache_read_share": cache_read_tokens / context_input_tokens if context_input_tokens else None,
+                "cache_creation_share": cache_creation_tokens / context_input_tokens if context_input_tokens else None,
+                "rows_seen": len(copies),
+                "first_row_id": first["row_id"],
+                "first_node_id": first["node_id"],
+                "usage_conflict": usage_conflict,
+                "imported_at_utc": iso_utc(imported_at),
+            }
+        )
+
+    events.sort(key=lambda row: (row["finished_at_epoch"], row["request_id"]))
+    stat = os.stat(db_path)
+    stats = {
+        "rows_scanned": rows_scanned,
+        "assistant_metric_rows": assistant_metric_rows,
+        "unparsed_rows": unparsed_rows,
+        "unique_generations": len(events),
+        "duplicate_rows_removed": assistant_metric_rows - len(events),
+        "usage_conflicts": usage_conflicts,
+        "missing_started": missing_started,
+        "formula_mismatches": formula_mismatches,
+        "source_db_size": stat.st_size,
+        "source_db_mtime_epoch": int(stat.st_mtime),
+    }
+    return events, stats
+
+
+_RATE_LIMIT_TEXT = "Reached free model rate limit"
+_RATE_MESSAGE_RE = re.compile(r"Reached free model rate limit\..*?\(at \d{2}:\d{2} UTC\)\.")
+_SESSION_RE = re.compile(r"(?:for session|session_id=)\s*([A-Za-z0-9][A-Za-z0-9_-]*)")
+_RESET_RE = re.compile(r"\(at (\d{2}):(\d{2}) UTC\)")
+_TS_RE = re.compile(r"^(\S+)")
+
+
+def _iter_log_lines(path: Path) -> Iterable[tuple[int, str]]:
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as handle:
+            for number, line in enumerate(handle, 1):
+                yield number, line
+    else:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for number, line in enumerate(handle, 1):
+                yield number, line
+
+
+def _normalized_rate_message(line: str) -> str:
+    match = _RATE_MESSAGE_RE.search(line)
+    if match:
+        return match.group(0)
+    start = line.find(_RATE_LIMIT_TEXT)
+    if start >= 0:
+        return line[start : start + 240].strip()
+    return line.strip()[:240]
+
+
+def _parse_reset(timestamp: datetime, line: str) -> datetime | None:
+    match = _RESET_RE.search(line)
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    reset = timestamp.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if reset < timestamp:
+        reset += timedelta(days=1)
+    return reset
+
+
+def extract_rate_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> list[dict[str, Any]]:
+    """Scan Devin CLI logs for free-model rate-limit errors.
+
+    Only files under cli/logs are scanned. The Electron mirror logs are ignored,
+    preventing duplicate evidence for the same process event.
+    """
+    log_dir = Path(log_dir)
+    if not log_dir.exists():
+        return []
+    files = sorted(
+        path
+        for path in log_dir.iterdir()
+        if path.is_file() and (path.name.endswith(".log") or path.name.endswith(".log.gz"))
+    )
+    events: list[dict[str, Any]] = []
+
+    for path in files:
+        pending: deque[dict[str, Any]] = deque()
+        try:
+            iterator = _iter_log_lines(path)
+            for line_number, line in iterator:
+                session_match = _SESSION_RE.search(line)
+                if session_match:
+                    for event in pending:
+                        if event.get("session_id") is None:
+                            event["session_id"] = session_match.group(1)
+                            break
+                for event in list(pending):
+                    event["_lines_left"] -= 1
+                    if event["_lines_left"] <= 0:
+                        pending.remove(event)
+
+                if _RATE_LIMIT_TEXT not in line:
+                    continue
+                ts_match = _TS_RE.search(line)
+                timestamp = parse_iso_utc(ts_match.group(1) if ts_match else None)
+                if timestamp is None:
+                    continue
+                message = _normalized_rate_message(line)
+                level = "ERROR" if " ERROR " in line else "WARN" if " WARN " in line else None
+                if "Exhausted inference retries" in line:
+                    event_type = "retry_exhausted"
+                elif "Transient inference error" in line:
+                    event_type = "retry_warning"
+                elif "ACP: agent error" in line:
+                    event_type = "acp_error"
+                elif "Sending error response" in line:
+                    event_type = "rpc_error"
+                else:
+                    event_type = "log_match"
+                reset_at = _parse_reset(timestamp, line)
+                digest = hashlib.sha256(
+                    f"{path.name}|{line_number}|{iso_utc(timestamp)}|{event_type}|{message}".encode("utf-8")
+                ).hexdigest()[:32]
+                event = {
+                    "event_key": digest,
+                    "timestamp_utc": iso_utc(timestamp),
+                    "timestamp_epoch": utc_epoch(timestamp),
+                    "timestamp_local": iso_local(timestamp),
+                    "level": level,
+                    "event_type": event_type,
+                    "session_id": None,
+                    "reset_at_utc": iso_utc(reset_at),
+                    "reset_at_epoch": utc_epoch(reset_at) if reset_at else None,
+                    "reset_at_local": iso_local(reset_at) if reset_at else None,
+                    "message": message,
+                    "source_file": str(path),
+                    "line_number": line_number,
+                    "_lines_left": 6,
+                }
+                direct_session = _SESSION_RE.search(line)
+                if direct_session:
+                    event["session_id"] = direct_session.group(1)
+                events.append(event)
+                pending.append(event)
+        except (OSError, gzip.BadGzipFile):
+            continue
+
+    # Remove scanner bookkeeping and exact duplicate key collisions.
+    unique: dict[str, dict[str, Any]] = {}
+    for event in events:
+        event.pop("_lines_left", None)
+        unique.setdefault(event["event_key"], event)
+    return sorted(unique.values(), key=lambda row: (row["timestamp_epoch"], row["source_file"], row["line_number"]))
+
+
+def build_rate_limit_episodes(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse repeated retry/ACP log lines into rate-limit episodes."""
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for event in events:
+        if event.get("reset_at_epoch"):
+            key = f"reset-{event['reset_at_epoch']}"
+        else:
+            key = f"unreset-{event['timestamp_epoch'] // 3600}"
+        groups[key].append(event)
+
+    episodes: list[dict[str, Any]] = []
+    for key, items in groups.items():
+        items.sort(key=lambda row: row["timestamp_epoch"])
+        first, last = items[0], items[-1]
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+        sessions = sorted({row["session_id"] for row in items if row.get("session_id")})
+        sources = sorted({Path(row["source_file"]).name for row in items})
+        episodes.append(
+            {
+                "episode_id": digest,
+                "first_seen_utc": first["timestamp_utc"],
+                "first_seen_epoch": first["timestamp_epoch"],
+                "first_seen_local": first["timestamp_local"],
+                "last_seen_utc": last["timestamp_utc"],
+                "last_seen_epoch": last["timestamp_epoch"],
+                "last_seen_local": last["timestamp_local"],
+                "reset_at_utc": first.get("reset_at_utc"),
+                "reset_at_epoch": first.get("reset_at_epoch"),
+                "reset_at_local": first.get("reset_at_local"),
+                "event_count": len(items),
+                "session_ids": ",".join(sessions),
+                "source_files": ",".join(sources),
+                "message": first["message"],
+            }
+        )
+    return sorted(episodes, key=lambda row: row["first_seen_epoch"])

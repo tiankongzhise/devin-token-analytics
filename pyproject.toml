@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "devin-token-analytics"
+version = "0.1.0"
+description = "Privacy-preserving Devin token usage extraction and analysis"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+devin-tokens = "devin_token_analytics.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
