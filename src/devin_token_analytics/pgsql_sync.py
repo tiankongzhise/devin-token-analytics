@@ -109,7 +109,12 @@ def _connect_postgres(config: PgSyncConfig):
         except Exception as exc:
             raise PgSyncError(f"cannot read Windows credential for PostgreSQL sync: {type(exc).__name__}") from exc
         if credential is None:
-            raise PgSyncError("Windows credential target for PostgreSQL sync was not found; reprovision or fix pg_password_credential")
+            raise PgSyncError(
+                "PostgreSQL account credential missing: the Windows Credential Manager target "
+                f"{config.password_credential!r} does not exist on this device. Ask the project administrator "
+                "to provision the database account and store its username/password under this target, "
+                "or configure a DSN that already contains credentials."
+            )
         try:
             dsn = inject_dsn_credentials(dsn, credential.get("username") or "", credential.get("password") or "")
         except ValueError as exc:

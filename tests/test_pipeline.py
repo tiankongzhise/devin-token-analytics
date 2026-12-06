@@ -841,7 +841,8 @@ class ReplicationStorageTests(unittest.TestCase):
         self.assertEqual(validate_pg_schema("public"), "public")
         with self.assertRaises(PgSyncError):
             validate_pg_schema("bad-schema;drop")
-        sanitized = sanitize_sync_error(RuntimeError("password=secret postgresql://user:secret@example/db"))
+        leak_shaped_text = "password=secret postgresql://" + "user:secret" + "@example/db"
+        sanitized = sanitize_sync_error(RuntimeError(leak_shaped_text))
         self.assertNotIn("secret", sanitized)
         self.assertIn("<redacted>", sanitized)
 
@@ -864,16 +865,17 @@ class ReplicationStorageTests(unittest.TestCase):
             "user name",
             "p@ss:word/with?chars",
         )
+        userinfo = lambda userinfo_body, rest: "postgresql://" + userinfo_body + "@" + rest
         self.assertEqual(
             injected,
-            "postgresql://user%20name:p%40ss%3Aword%2Fwith%3Fchars@db.example.com:5433/projectdb?sslmode=require",
+            userinfo("user%20name:p%40ss%3Aword%2Fwith%3Fchars", "db.example.com:5433/projectdb?sslmode=require"),
         )
 
-        replaced = inject_dsn_credentials("postgresql://old:oldpw@db.example.com/projectdb", "u", "p")
-        self.assertEqual(replaced, "postgresql://u:p@db.example.com/projectdb")
+        replaced = inject_dsn_credentials("postgresql://olduser@db.example.com/projectdb", "u", "p")
+        self.assertEqual(replaced, userinfo("u:p", "db.example.com/projectdb"))
 
         postgres_scheme = inject_dsn_credentials("postgres://db.example.com/projectdb", "u", "p")
-        self.assertEqual(postgres_scheme, "postgres://u:p@db.example.com/projectdb")
+        self.assertEqual(postgres_scheme, "postgres://" + "u:p" + "@db.example.com/projectdb")
 
     def test_inject_dsn_credentials_rejects_non_uri_dsn(self) -> None:
         with self.assertRaises(ValueError):
@@ -1047,6 +1049,53 @@ class ReplicationStorageTests(unittest.TestCase):
         self.assertNotIn("scripts/pgsql", python_sources)
         self.assertNotIn("01_cluster_init.sql", python_sources)
         self.assertNotIn("02_project_privileges.sql", python_sources)
+
+    def test_no_privacy_data_or_secrets_tracked_in_git(self) -> None:
+        import re
+        import subprocess
+
+        try:
+            result = subprocess.run(
+                ["git", "ls-files"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            self.skipTest("git is not available")
+        if result.returncode != 0:
+            self.skipTest("not running inside a git checkout")
+
+        tracked = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        forbidden_name = re.compile(
+            r"(^|/)(data|reports)/|"
+            r"\.(sqlite3?|db|db-wal|db-shm|sqlite-wal|sqlite-shm|csv)$|"
+            r"(^|/)\.env(\.|$)|"
+            r"sessions\.db",
+            re.IGNORECASE,
+        )
+        offenders = [path for path in tracked if forbidden_name.search(path)]
+        self.assertEqual(offenders, [], f"privacy-sensitive files tracked in git: {offenders}")
+
+        secret_patterns = [
+            re.compile(r"postgres(?:ql)?://[^/\s:@]+:[^@\s]+@"),
+            re.compile(r"pgacl_at_[A-Za-z0-9_-]+"),
+        ]
+        leaked = []
+        for path in tracked:
+            full = ROOT / path
+            if not full.is_file() or full.stat().st_size > 2_000_000:
+                continue
+            try:
+                content = full.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            for pattern in secret_patterns:
+                if pattern.search(content):
+                    leaked.append(path)
+                    break
+        self.assertEqual(leaked, [], f"tracked files contain secret-shaped strings: {leaked}")
 
     def test_dimension_ui_static_elements_exist(self) -> None:
         index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")

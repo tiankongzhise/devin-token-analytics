@@ -103,7 +103,7 @@ Windows 一键入口由两个 PowerShell 脚本组成：用户先运行一次 `s
 - 不把 message content、thinking、tool_calls、session title、登录邮箱、auth token/API key 写入 SQLite、PostgreSQL、报告或其他可提交产物；session title 只允许在 loopback WebUI 响应中临时出现。
 - `devin.unleash.launchFlags`、plan cache 和 desktopShell annotation 中只提取 opaque account/org/user id 与团队显示名；`windsurfAuthStatus` 等认证材料永远不导入。
 - PostgreSQL DSN 只允许来自 CLI、环境变量或被 gitignore 的本地配置；同步错误会脱敏 password/URL credential。数据库密码优先只存 Windows 凭据管理器：`pg_password_credential` 配置凭据 target 标识，`win_cred.read_generic_credential` 在连接时于内存读取用户名/密码并由 `inject_dsn_credentials` percent-encode 注入 `postgresql://` URI；密码不进入配置文件、命令行参数或日志。
-- SQLite 输出在仓库内，因为它不含对话正文或会话标题；如未来要发布远端，应重新审查项目路径、session id、设备名和 opaque account id 是否可公开。
+- SQLite 数据产物、Markdown 报告和原始快照**不得提交进 git**：虽然不含对话正文，但包含项目路径、session id、设备名和 opaque account id，发布公开仓库前已从历史中清除并由 `test_no_privacy_data_or_secrets_tracked_in_git` 机器强制；`data/`、`reports/` 整体 gitignore。
 
 ## 错误处理与恢复
 

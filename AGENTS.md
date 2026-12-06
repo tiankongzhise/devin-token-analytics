@@ -6,14 +6,14 @@
 |---|---|
 | 项目类型 | 无 UI 的本地数据分析 pipeline |
 | 当前阶段 | 初始实现已按用户明确要求端到端交付；后续进入增量维护 |
-| 数据产物 | `data/devin_tokens.sqlite` |
-| 报告产物 | `reports/devin_token_report.md` |
+| 数据产物 | `data/devin_tokens.sqlite`（本机隐私数据，gitignore，不得提交） |
+| 报告产物 | `reports/devin_token_report.md`（本机隐私数据，gitignore，不得提交） |
 | 人工审核门 | 无 UI 粗图/高保真/Demo 门；后续若改变 token 口径、隐私边界或输出 schema，需先向用户确认 |
 
 ## 不可违反的约束
 
 1. 本项目是 Python 项目，必须使用 `uv` 管理 `.venv`；测试和运行必须通过本项目虚拟环境，不得污染或依赖全局 Python 环境。
-2. `.venv/`、原始 Devin `sessions.db` 副本、WAL/SHM sidecar、prompt、assistant 正文、工具输入/输出、会话标题、登录邮箱、API key/认证材料和 PostgreSQL 连接串不得提交。
+2. `.venv/`、原始 Devin `sessions.db` 副本、WAL/SHM sidecar、prompt、assistant 正文、工具输入/输出、会话标题、登录邮箱、API key/认证材料和 PostgreSQL 连接串不得提交。`data/`（含 SQLite 数据产物）、`reports/`（含 Markdown 报告）同样不得提交——它们含项目路径/session id/opaque id，已由 `test_no_privacy_data_or_secrets_tracked_in_git` 机器强制，发布公开仓库前已从 git 历史清除。
 3. 数据只写 SQLite，不写 CSV 作为数据存储格式。
 4. 不要默认推送到远端；只有用户明确要求时才 push。
 5. 本仓库本地 git 提交身份：`notebook <tiankongzhise@163.com>`。

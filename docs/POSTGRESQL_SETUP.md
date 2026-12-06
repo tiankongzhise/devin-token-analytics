@@ -153,13 +153,14 @@ SQL 脚本只负责建库、建角色、项目 schema 和授权；PostgreSQL 复
 uv run devin-tokens all --no-pg-sync
 ```
 
-然后使用管理员/迁移账号执行一次带 DDL 权限的同步 migration：
+然后使用管理员/迁移账号执行一次带 DDL 权限的同步 migration。推荐先由人把管理员账号的用户名/密码存入 Windows 凭据管理器（target 的 UserName 字段存数据库用户名、blob 存密码），再用凭据标识执行，密码不出现在命令行：
 
 ```bash
 uv run devin-tokens sync \
-  --pg-dsn "postgresql://devin_token_admin:<管理员密码>@<pg-host>:5432/devin_token_analytics" \
+  --pg-dsn "postgresql://<pg-host>:5432/devin_token_analytics" \
   --pg-schema devin_tokens \
-  --pg-manage-schema
+  --pg-manage-schema \
+  --pg-password-credential "<管理员凭据 target>"
 ```
 
 `--pg-manage-schema` 是唯一允许项目执行 PostgreSQL DDL/additive migration 的开关；它只能通过 CLI 单次显式传入，不能写入长期 config/env。除非确实在做迁移，否则不要把管理员 DSN 配进 `serve` 或长期用户配置。

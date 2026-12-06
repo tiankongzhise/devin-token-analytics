@@ -22,6 +22,8 @@
 
 `cache_creation_tokens` 对 SWE 系列 generation 当前基本为 `null`。SQLite 和报告中的“缓存写入”只是已上报部分；不能把 SWE 行中的 0 理解为服务端一定没有发生缓存写入。报告同时给出字段覆盖率。
 
+`data/` 下的 SQLite 数据产物和 `reports/` 下的 Markdown 报告虽然不含对话正文，但包含项目路径、session id、设备与账号 opaque id，属于**本机隐私数据**：它们被 `.gitignore` 整体排除，不得提交，且有单元测试机器强制（扫描 git 跟踪文件中的数据文件、带密码 DSN 和 provisioning token 形态字符串）。
+
 ## 环境要求
 
 - Windows 本机已安装 Devin，并存在 `%APPDATA%\Devin\cli\sessions.db`；
