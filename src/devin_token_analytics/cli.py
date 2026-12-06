@@ -32,9 +32,33 @@ from .timeutil import UTC, iso_utc
 from .webserver import serve
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SQLITE_PATH = PROJECT_ROOT / "data" / "devin_tokens.sqlite"
-DEFAULT_REPORT_PATH = PROJECT_ROOT / "reports" / "devin_token_report.md"
-DEFAULT_WEB_ROOT = PROJECT_ROOT / "web"
+
+
+def _frozen_base() -> Path | None:
+    """Return the portable base directory when running as a PyInstaller binary."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return None
+
+
+def _default_output_root() -> Path:
+    frozen = _frozen_base()
+    if frozen is not None:
+        return frozen
+    return PROJECT_ROOT
+
+
+def _default_web_root() -> Path:
+    if getattr(sys, "frozen", False):
+        bundle = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        return bundle / "web"
+    return PROJECT_ROOT / "web"
+
+
+_OUTPUT_ROOT = _default_output_root()
+DEFAULT_SQLITE_PATH = _OUTPUT_ROOT / "data" / "devin_tokens.sqlite"
+DEFAULT_REPORT_PATH = _OUTPUT_ROOT / "reports" / "devin_token_report.md"
+DEFAULT_WEB_ROOT = _default_web_root()
 
 
 def build_parser() -> argparse.ArgumentParser:

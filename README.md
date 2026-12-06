@@ -24,6 +24,10 @@
 
 `data/` 下的 SQLite 数据产物和 `reports/` 下的 Markdown 报告虽然不含对话正文，但包含项目路径、session id、设备与账号 opaque id，属于**本机隐私数据**：它们被 `.gitignore` 整体排除，不得提交，且有单元测试机器强制（扫描 git 跟踪文件中的数据文件、带密码 DSN 和 provisioning token 形态字符串）。
 
+## 二进制分发
+
+不提供源码环境时，可以从 GitHub Releases 下载单文件 `devin-tokens.exe`：本地分析与 WebUI 零配置可用，多设备同步只需用户级配置加由人保障的 Windows 凭据。新设备接入与 maintainer 发版流程见 [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md)。
+
 ## 环境要求
 
 - Windows 本机已安装 Devin，并存在 `%APPDATA%\Devin\cli\sessions.db`；
