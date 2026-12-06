@@ -24,7 +24,7 @@
 | 包管理 | uv + `.venv`，不用全局 Python | 高（用户明确指定） |
 | 持久化 | SQLite，单一文件、事务、本地查询和聚合都合适 | 高（用户明确指定） |
 | 原始内容 | 不导出 prompt/正文/工具负载/标题，降低隐私风险 | 高 |
-| 前端 | 无 UI；Markdown + SQLite + 可选 notebook 即可 | 高 |
+| 前端 | 初始判断无 UI；后续已按用户需求扩展为 localhost WebUI + Markdown + SQLite，WebUI 不引入外部 CDN | 高 |
 
 ## 关键不确定性与处理
 

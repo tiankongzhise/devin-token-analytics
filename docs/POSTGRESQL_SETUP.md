@@ -20,6 +20,44 @@
 - 凭据 target 的 UserName 字段保存数据库用户名，blob 保存密码；应用通过 `pg_password_credential` 配置该标识，连接时在内存中读取并注入 DSN。
 - 主机、端口、库名等非秘密连接信息保存在仓库外的用户级配置（`%APPDATA%\devin-token-analytics\config.json`），不记录在本文档。
 
+### 跨设备迁移凭据与便携迁移包
+
+在不同 Windows 设备间迁移 `admin` / `app` / `readonly` 三个凭据时，推荐使用 WebUI「迁移包」页生成完整便携迁移包。生成器会把主程序二进制、凭据迁移二进制、非秘密配置、图标、安装/启动脚本、说明和 SHA256 manifest 写入用户选择的输出文件夹；启用凭据导出时还会生成一次性加密 Markdown 迁移包。迁移包不包含本机分析数据库、Markdown 报告、会话标题或明文数据库密码。
+
+迁移口令至少 12 个字符。交互式命令行导出仍使用无回显输入；WebUI 生成时，口令只通过 loopback POST 发送到本机服务，并由服务通过 stdin 传给 `pg-cred-migrate.exe export --passphrase-stdin`。口令不得作为命令行参数，也不得写入日志、SQLite、报告或 manifest。`--passphrase-stdin` 只允许本机自动化读取一次口令，不是口令值参数。
+
+加密格式为 PBKDF2-HMAC-SHA256 600,000 次迭代 + AES-256-GCM；Markdown 只包含凭据标识和加密负载。它是一次性传输载体，不是凭据存储位置；导入验证成功后必须删除。
+
+#### 生成便携迁移包
+
+在有源码和 Go 工具链的设备上先构建两个二进制（仓库根目录）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-binary.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-pg-cred-migrate.ps1
+```
+
+启动 WebUI：
+
+```powershell
+uv run devin-tokens serve
+```
+
+打开 http://127.0.0.1:8765/ 的「迁移包」页，填写一个绝对输出路径、迁移口令并生成。也可以使用已构建的 `dist\devin-tokens.exe serve` 从二进制 WebUI 生成。输出文件夹可直接复制到第二台 Windows 设备。
+
+#### 第二台设备导入与安装
+
+先把整个输出文件夹复制到最终长期使用位置，再执行：
+
+```cmd
+import-pg-credentials.cmd
+install-webui-shortcut.cmd
+```
+
+导入会要求输入同一个口令，并把三个凭据写回第二台设备的 Windows 凭据管理器。已存在的 target 默认跳过；确认要覆盖时执行 `import-pg-credentials.cmd --overwrite`。`install-webui-shortcut.cmd` 会在配置缺失时复制非秘密 config、执行 `devin-tokens.exe all` 初始化本地 SQLite/报告并创建桌面 WebUI 快捷方式。
+
+如需手工执行底层工具，也可以运行 `pg-cred-migrate.exe export` / `import`；不使用 `--passphrase-stdin` 时口令通过交互式无回显输入读取。手工复制配置前必须确认其中只含无密码 DSN、schema 和凭据标识；如果其中曾写入带密码 DSN，不要复制，应在第二台设备重建为无密码配置。
+
 ### 服务约束
 
 - 该服务只支持 `public` schema，因此本部署必须配置 `pg_schema: public`（而不是自托管路径默认的 `devin_tokens`）。

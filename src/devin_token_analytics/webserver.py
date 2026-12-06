@@ -34,6 +34,7 @@ from .db import (
 )
 from .identity import annotate_fact_rows, build_identity_context, dimension_rows
 from .pgsql_sync import get_sync_status, start_pg_sync_worker
+from .portable_bundle import MAX_JSON_BODY_BYTES, PortableBundleError, create_portable_bundle
 from .extract import (
     build_rate_limit_episodes,
     build_usage_quota_episodes,
@@ -49,6 +50,8 @@ WEBUI_SERVICE_NAME = "devin-token-analytics-webui"
 WEBUI_METADATA_FILENAME = "webui-service.json"
 SHUTDOWN_HEADER = "X-Devin-Token-Analytics-Shutdown"
 SHUTDOWN_HEADER_VALUE = "confirmed"
+PORTABLE_BUNDLE_HEADER = "X-Devin-Token-Analytics-Portable-Bundle"
+PORTABLE_BUNDLE_HEADER_VALUE = "confirmed"
 
 
 class WebUIHTTPServer(ThreadingHTTPServer):
@@ -83,6 +86,23 @@ def _is_loopback_client(handler: BaseHTTPRequestHandler) -> bool:
     if ipv4_mapped is not None:
         address = ipv4_mapped
     return address.is_loopback
+
+
+def _read_json_body(handler: BaseHTTPRequestHandler, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
+    if length <= 0 or length > max_bytes:
+        raise ValueError(f"request body must be 1..{max_bytes} bytes")
+    raw = handler.rfile.read(length)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("request body must be valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("request body must be a JSON object")
+    return payload
 
 
 def _safe_print(message: str) -> None:
@@ -435,6 +455,46 @@ def make_handler(
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib API
             path = unquote(urlparse(self.path).path)
+            if path == "/api/portable-bundle":
+                if not _is_loopback_client(self):
+                    _json_response(self, {"ok": False, "error": "portable bundle generation is limited to loopback clients"}, 403)
+                    return
+                if self.headers.get(PORTABLE_BUNDLE_HEADER) != PORTABLE_BUNDLE_HEADER_VALUE:
+                    _json_response(self, {"ok": False, "error": "missing portable bundle confirmation header"}, 403)
+                    return
+                try:
+                    payload = _read_json_body(self)
+                except ValueError as exc:
+                    _json_response(self, {"ok": False, "error": str(exc)}, 400)
+                    return
+                passphrase = payload.get("credential_passphrase", "")
+                include_credentials = payload.get("include_credentials", True)
+                overwrite = payload.get("overwrite", False)
+                output_dir = payload.get("output_dir", "")
+                if not isinstance(passphrase, str):
+                    _json_response(self, {"ok": False, "error": "credential_passphrase must be a string"}, 400)
+                    return
+                if not isinstance(include_credentials, bool) or not isinstance(overwrite, bool):
+                    _json_response(self, {"ok": False, "error": "include_credentials and overwrite must be booleans"}, 400)
+                    return
+                if not isinstance(output_dir, str):
+                    _json_response(self, {"ok": False, "error": "output_dir must be a string"}, 400)
+                    return
+                try:
+                    result = create_portable_bundle(
+                        output_dir=output_dir,
+                        credential_passphrase=passphrase,
+                        include_credentials=include_credentials,
+                        overwrite=overwrite,
+                    )
+                except PortableBundleError as exc:
+                    _json_response(self, {"ok": False, "error": str(exc)}, 400)
+                    return
+                except OSError as exc:
+                    _json_response(self, {"ok": False, "error": str(exc)}, 500)
+                    return
+                _json_response(self, result)
+                return
             if path == "/api/shutdown":
                 if not _is_loopback_client(self):
                     _json_response(self, {"ok": False, "error": "shutdown is limited to loopback clients"}, 403)

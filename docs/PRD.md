@@ -17,6 +17,7 @@
 - 输出日/周/月和同环比；
 - 生成中文 Markdown 报告和 localhost WebUI；
 - 提供 Windows 一键后台静默启动入口，并在 WebUI 内提供显式关闭服务按钮；
+- 在 WebUI 提供便携迁移包生成入口，按用户选择的文件夹输出可复制到第二台 Windows 设备的二进制、非秘密配置、安装脚本和可选加密凭据迁移包；
 - 对相邻免费限额计算命中间隔、reset 后免费 SWE 消耗、等效每小时恢复速率；
 - 对付费 quota 命中计算 paid Claude 的 rolling/本地日历对照窗口，但不估算官方 reset；
 - 增加设备与账号维度，支持按设备、按账号、按设备×账号聚合；
@@ -44,4 +45,5 @@
 9. 报告/WebUI 能按设备、账号、设备×账号展示聚合；账号标签不暴露邮箱，并明确 best-effort 归因边界。
 10. 配置 PostgreSQL 后本机 outbox 可幂等推送，其他设备事实可拉回本地；未配置或连接失败时本地 pipeline 仍完整可用。
 11. `scripts/pgsql/` SQL 能由管理员手动完成项目库/schema/角色/正向授权；日常同步账号不执行 DDL，只有显式 `--pg-manage-schema` 的管理员/迁移 DSN 能执行 additive migration。
-12. 测试通过，且不依赖全局 Python。
+12. WebUI 迁移包入口能在指定文件夹生成完整便携迁移包，manifest 与文件 hash 一致，且不包含 `data/`、`reports/`、SQLite/WAL/SHM、明文数据库密码或迁移口令。
+13. 测试通过，且不依赖全局 Python。

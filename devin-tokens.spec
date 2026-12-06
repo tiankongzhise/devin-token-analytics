@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('web', 'web')]
+datas = [('web', 'web'), ('assets/icon.ico', 'assets'), ('templates/portable', 'templates/portable')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('psycopg')

@@ -15,7 +15,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 项目类型 | 无 UI 的本地数据分析 pipeline |
+| 项目类型 | 本地数据分析 pipeline + localhost WebUI（核心 Python；凭据迁移辅助工具为独立 Go 二进制） |
 | 当前阶段 | 初始实现已按用户明确要求端到端交付；后续进入增量维护 |
 | 数据产物 | `data/devin_tokens.sqlite`（本机隐私数据，gitignore，不得提交） |
 | 报告产物 | `reports/devin_token_report.md`（本机隐私数据，gitignore，不得提交） |
@@ -23,14 +23,14 @@
 
 ## 不可违反的约束
 
-1. 本项目是 Python 项目，必须使用 `uv` 管理 `.venv`；测试和运行必须通过本项目虚拟环境，不得污染或依赖全局 Python 环境。
+1. 本项目核心 pipeline 是 Python 项目，必须使用 `uv` 管理 `.venv`；Python 测试和运行必须通过本项目虚拟环境，不得污染或依赖全局 Python 环境。`tools/pg-cred-migrate/` 是独立 Go 凭据迁移辅助工具，其测试和编译使用 Go 工具链，产物为不依赖 Python/uv/源码的单文件 Windows 二进制。
 2. `.venv/`、原始 Devin `sessions.db` 副本、WAL/SHM sidecar、prompt、assistant 正文、工具输入/输出、会话标题、登录邮箱、API key/认证材料和 PostgreSQL 连接串不得提交。`data/`（含 SQLite 数据产物）、`reports/`（含 Markdown 报告）同样不得提交——它们含项目路径/session id/opaque id，已由 `test_no_privacy_data_or_secrets_tracked_in_git` 机器强制，发布公开仓库前已从 git 历史清除。
 3. 数据只写 SQLite，不写 CSV 作为数据存储格式。
 4. 不要默认推送到远端；只有用户明确要求时才 push。
 5. 本仓库本地 git 提交身份：`notebook <tiankongzhise@163.com>`。
 6. PostgreSQL 建库、建角色、授权 SQL 只能操作本项目数据库/schema/角色，必须使用正向授权，不得批量撤销权限或触碰其他数据库；这些 SQL 只由管理员手动执行，项目代码不得自动执行。
 7. PostgreSQL 日常同步账号按最小权限运行；默认同步不得执行 DDL，只有用户显式使用 `--pg-manage-schema` 并配置管理员/迁移账号时才允许 additive migration。
-8. 数据库密码只允许存 Windows 凭据管理器，不得回显、不得写入仓库/文档/用户级配置文件/命令行参数；配置与文档只记录凭据标识（target 名），应用连接时经 `pg_password_credential` 在内存注入。当前部署由 pgacl-preset 服务 provisioning，凭据标识为 `devin-token-analytics/pgsql/devin_token_analytics/{admin,app,readonly}`，schema 固定为 `public`。
+8. 数据库密码只允许以明文存于 Windows 凭据管理器，不得回显、不得写入仓库/文档/用户级配置文件/命令行参数；唯一例外是用户显式运行 `pg-cred-migrate` 或 WebUI「迁移包」生成的一次性口令加密迁移包，该包只存密文且导入验证后必须删除；迁移口令不得作为命令行参数，WebUI/本地自动化只能经 stdin 传给 `pg-cred-migrate --passphrase-stdin`，不得写日志/SQLite/报告/manifest。配置与文档只记录凭据标识（target 名），应用连接时经 `pg_password_credential` 在内存注入。当前部署由 pgacl-preset 服务 provisioning，凭据标识为 `devin-token-analytics/pgsql/devin_token_analytics/{admin,app,readonly}`，schema 固定为 `public`。
 9. GitHub HTTPS 认证统一使用 Windows 凭据管理器中的 `github-tk`（满权限 token）：git push/pull 经 `scripts/git_credential_wincred.py` 凭据助手读取，REST API 调用在内存中读取使用；token 不得回显、不得写入远端 URL、`.git/config`、文档或命令行参数。不要使用 `gh` CLI（本机未安装且交互授权易出错）。git 不走 Windows 系统代理：本机网络访问 github.com 需要显式 `HTTPS_PROXY=http://127.0.0.1:10808`（逐命令环境变量，不写 git config）；Python urllib/curl 自动用系统代理无需配置。远端仓库：`https://github.com/tiankongzhise/devin-token-analytics`（公开）。
 
 ## 常用命令（仓库根目录）
@@ -41,10 +41,14 @@ uv run devin-tokens all
 uv run devin-tokens serve
 uv run python -m unittest discover -s tests -v
 uv run python -m compileall -q src scripts tests
+cd tools/pg-cred-migrate && go test ./...
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-binary.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-pg-cred-migrate.ps1
 ```
 
 ## 修改规则
 
+- 修改便携迁移包生成逻辑时同步更新 `templates/portable/`、`docs/CR-001-portable-migration-bundle.md`、`docs/DISTRIBUTION.md`、`docs/POSTGRESQL_SETUP.md` 和测试；输出目录中的脚本是生成产物，不作为权威来源手工维护。
 - 修改 token 口径时同步更新 `README.md`、报告说明和测试。
 - 修改 SQLite schema 时同步更新 `db.py`、`pgsql_sync.py` 的中心表映射、分析表生成逻辑和 `docs/ARCHITECTURE.md`；优先考虑 additive migration。
 - PostgreSQL 只能作为异步最终一致交换层；本机 SQLite 写入、分析和 WebUI 不得因 PostgreSQL 不可用而失败。复制协议只 upsert 隐私安全事实，不传播删除。
@@ -60,4 +64,6 @@ uv run python -m compileall -q src scripts tests
 - `uv run devin-tokens serve` 能在 localhost 提供 WebUI 与 `/api/dashboard`；
 - 报告中的 limit 时间、核心 scope、设备/账号分布和对比表与 SQLite 查询一致；
 - 配置 PostgreSQL 时 `uv run devin-tokens sync` 能完成或把脱敏错误写入本地状态且不阻塞本地 pipeline；未显式 `--pg-manage-schema` 的运行时同步不得发出 DDL；
+- 修改凭据迁移工具时 `cd tools/pg-cred-migrate && go test ./...` 与 `scripts/build-pg-cred-migrate.ps1` 通过，且二进制不依赖 Python/uv/源码；
+- 修改便携迁移包功能时，WebUI/API 能在指定目录生成完整文件夹，manifest hash 与实际一致，输出不含 `data/`、`reports/`、SQLite/WAL/SHM 或明文秘密；
 - 无隐私文本、无 `.venv`、无 CSV 数据文件、无 PostgreSQL DSN 进入 git。

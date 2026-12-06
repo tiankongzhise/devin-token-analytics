@@ -7,7 +7,7 @@
 <body>
 <header class="topbar">
   <div><h1>Devin Token 用量分析</h1><p class="subtitle">SQLite 驱动的本地报告 · 不导出对话内容</p></div>
-  <nav class="tabs"><button class="tab active" data-page="overview">总览</button><button class="tab" data-page="dimension">设备/账号</button><button class="tab" data-page="period">周期分析</button><button class="tab" data-page="limit">限流分析</button></nav>
+  <nav class="tabs"><button class="tab active" data-page="overview">总览</button><button class="tab" data-page="dimension">设备/账号</button><button class="tab" data-page="period">周期分析</button><button class="tab" data-page="limit">限流分析</button><button class="tab" data-page="portable">迁移包</button></nav>
   <div class="actions"><button id="time-mode">UTC</button><button id="token-mode">示意</button><button id="sync">同步数据</button><button id="refresh">刷新</button><a class="button secondary" href="/report.md" target="_blank">Markdown</a><button id="shutdown" class="danger">关闭服务</button></div>
 </header>
 <main>
@@ -46,6 +46,28 @@
     <section class="panel"><div class="panel-title"><h2>付费 usage quota</h2><span class="hint">仅付费 Claude；与 free limit 独立</span></div><div class="table-wrap" id="quota-episodes"></div><div class="table-wrap" id="quota-windows"></div><p class="muted">付费 quota 日志不提供 reset 时间；窗口只是 rolling / 本地日历对照，不是官方账单边界。</p></section>
     <section class="panel"><div class="panel-title"><h2>两次免费限额间隔与恢复估算</h2><span class="hint">仅免费 SWE；单窗口 + 滑动平滑</span></div><div class="table-wrap" id="recovery-intervals"></div><div class="table-wrap" id="recovery-tokens"></div><p class="muted">滑动平滑：最多合并当前及前两个恢复窗口，按 token 总量 ÷ 总可运行小时计算；窗口不足时与单窗口相同。</p></section>
     <section class="panel"><div class="panel-title"><h2>24h滑动窗口 vs 自然日上限假设</h2><span class="hint">仅免费 SWE；证据对照，不是服务端事实</span></div><div class="selectors"><label>限流口径 <select id="limit-window-mode"><option value="rolling">限流前24小时滑动窗口</option><option value="calendar">自然日累计</option></select></label></div><div class="table-wrap" id="limit-window-table"></div><div id="limit-inference"></div></section>
+  </div>
+
+  <div id="page-portable" class="page hidden">
+    <section class="panel">
+      <div class="panel-title"><h2>生成便携迁移包</h2><span class="hint">输出为可复制到第二台 Windows 设备的文件夹；不包含分析数据或明文秘密</span></div>
+      <form id="portable-bundle-form" class="portable-form">
+        <label class="field wide">输出文件夹地址
+          <input id="portable-output" type="text" spellcheck="false" placeholder="C:\Users\you\Desktop\devin-token-portable" required>
+        </label>
+        <label class="checkbox"><input id="portable-include-credentials" type="checkbox" checked> 包含加密凭据迁移包</label>
+        <label class="field">迁移口令（至少 12 个字符）
+          <input id="portable-passphrase" type="password" minlength="12" autocomplete="new-password">
+        </label>
+        <label class="field">确认迁移口令
+          <input id="portable-passphrase-confirm" type="password" minlength="12" autocomplete="new-password">
+        </label>
+        <label class="checkbox"><input id="portable-overwrite" type="checkbox"> 覆盖输出目录中已存在的同名生成文件（不会删除未知文件）</label>
+        <div class="form-actions"><button id="portable-generate" type="submit">生成便携迁移包</button></div>
+      </form>
+      <div id="portable-result" class="portable-result muted">填写输出路径后生成。凭据口令只发送到本机 localhost 服务，并经 stdin 传给 pg-cred-migrate.exe；不会写入命令行、日志、SQLite、报告或 manifest。</div>
+      <p class="muted">生成内容：两个二进制、非秘密 config、图标、安装/启动脚本、说明、SHA256 manifest，以及可选的加密凭据迁移包。不会复制 data/、reports/ 或 SQLite 分析产物。</p>
+    </section>
   </div>
 </main>
 <script src="/static/app.js" defer></script>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 import urllib.error
 import urllib.request
@@ -37,6 +39,15 @@ from devin_token_analytics.identity import (
     build_identity_context,
     stable_event_key,
 )
+from devin_token_analytics.portable_bundle import (
+    BASE_OUTPUT_FILENAMES,
+    MANIFEST_FILENAME,
+    TRANSFER_FILENAME,
+    PortableBundleError,
+    PortableBundleSources,
+    create_portable_bundle,
+    validate_portable_config,
+)
 from devin_token_analytics.pgsql_sync import (
     PG_TABLE_NAMES,
     PUSH_ORDER,
@@ -63,6 +74,8 @@ from devin_token_analytics.timeutil import local_day_start_epoch, parse_iso_utc
 from devin_token_analytics.periods import reference_specs, shift_months_clamped
 from devin_token_analytics.report import write_markdown_report
 from devin_token_analytics.webserver import (
+    PORTABLE_BUNDLE_HEADER,
+    PORTABLE_BUNDLE_HEADER_VALUE,
     SHUTDOWN_HEADER,
     SHUTDOWN_HEADER_VALUE,
     WEBUI_SERVICE_NAME,
@@ -163,6 +176,238 @@ class PowerShellLauncherTests(unittest.TestCase):
         self.assertIn("$shortcut.IconLocation = $IconLocation", installer_script)
         self.assertTrue((ROOT / "assets" / "icon.ico").is_file())
         self.assertFalse((ROOT / "start-webui-hidden.vbs").exists())
+
+
+class PortableBundleTests(unittest.TestCase):
+    def make_sources(self, root: Path) -> PortableBundleSources:
+        (root / "devin.exe").write_bytes(b"fake-devin-exe")
+        (root / "pg.exe").write_bytes(b"fake-pg-exe")
+        (root / "icon.ico").write_bytes(b"fake-icon")
+        (root / "config.json").write_text(
+            json.dumps(
+                {
+                    "pg_dsn": "postgresql://db.example.internal:5432/devin_token_analytics",
+                    "pg_schema": "public",
+                    "pg_password_credential": "devin-token-analytics/pgsql/devin_token_analytics/app",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return PortableBundleSources(
+            devin_exe=root / "devin.exe",
+            pg_cred_migrate_exe=root / "pg.exe",
+            config_json=root / "config.json",
+            icon_ico=root / "icon.ico",
+            template_dir=ROOT / "templates" / "portable",
+        )
+
+    def test_create_portable_bundle_without_credentials_copies_only_generated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = self.make_sources(root)
+            output = root / "bundle-output"
+            result = create_portable_bundle(str(output), include_credentials=False, sources=sources)
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["credential_transfer"], "not_included")
+            self.assertEqual(set(result["files"]), set(BASE_OUTPUT_FILENAMES))
+            self.assertNotIn(TRANSFER_FILENAME, result["files"])
+            self.assertFalse((output / "data").exists())
+            self.assertFalse((output / "reports").exists())
+            self.assertEqual((output / "config.json").read_bytes(), (root / "config.json").read_bytes())
+            self.assertEqual((output / "devin-tokens.exe").read_bytes(), b"fake-devin-exe")
+            self.assertEqual((output / "pg-cred-migrate.exe").read_bytes(), b"fake-pg-exe")
+
+            manifest = json.loads((output / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["format"], "devin-token-analytics-portable-bundle")
+            self.assertEqual(manifest["credential_transfer"], "not_included")
+            self.assertNotIn(str(output), json.dumps(manifest, ensure_ascii=False))
+            self.assertEqual(set(manifest["files"]), set(BASE_OUTPUT_FILENAMES) - {MANIFEST_FILENAME})
+            for name, entry in manifest["files"].items():
+                self.assertEqual(entry["sha256"], hashlib.sha256((output / name).read_bytes()).hexdigest())
+
+    def test_create_portable_bundle_requires_explicit_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = self.make_sources(root)
+            output = root / "bundle-output"
+            create_portable_bundle(str(output), include_credentials=False, sources=sources)
+            with self.assertRaises(PortableBundleError):
+                create_portable_bundle(str(output), include_credentials=False, sources=sources)
+            result = create_portable_bundle(str(output), include_credentials=False, overwrite=True, sources=sources)
+            self.assertTrue(result["ok"])
+
+    def test_portable_config_rejects_embedded_credentials_without_leaking_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.json"
+            secret = "plain-test-secret"
+            config.write_text(json.dumps({"pg_dsn": "postgresql://" + "user:" + secret + "@db.example.internal/app"}), encoding="utf-8")
+            with self.assertRaises(PortableBundleError) as raised:
+                validate_portable_config(config)
+            self.assertNotIn(secret, str(raised.exception))
+
+            config.write_text(json.dumps({"pg_password": secret}), encoding="utf-8")
+            with self.assertRaises(PortableBundleError):
+                validate_portable_config(config)
+
+    def test_credential_export_passes_passphrase_by_stdin_not_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = self.make_sources(root)
+            output = root / "bundle-output"
+            passphrase = "fixture-passphrase-123"
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append((command, kwargs))
+                transfer = Path(command[command.index("--output") + 1])
+                transfer.write_text("encrypted fixture", encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+            with mock.patch("devin_token_analytics.portable_bundle.subprocess.run", side_effect=fake_run):
+                result = create_portable_bundle(
+                    str(output),
+                    credential_passphrase=passphrase,
+                    include_credentials=True,
+                    sources=sources,
+                )
+
+            self.assertEqual(result["credential_transfer"], "created")
+            self.assertTrue((output / TRANSFER_FILENAME).is_file())
+            self.assertEqual(len(calls), 1)
+            command, kwargs = calls[0]
+            self.assertIn("--passphrase-stdin", command)
+            self.assertNotIn(passphrase, command)
+            self.assertEqual(kwargs["input"], passphrase.encode("utf-8") + b"\n")
+
+    def test_credential_export_failure_leaves_no_partial_generated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = self.make_sources(root)
+            output = root / "bundle-output"
+
+            def failed_run(command, **kwargs):
+                return SimpleNamespace(returncode=2, stdout=b"", stderr=b"credential export failed")
+
+            with mock.patch("devin_token_analytics.portable_bundle.subprocess.run", side_effect=failed_run):
+                with self.assertRaises(PortableBundleError):
+                    create_portable_bundle(
+                        str(output),
+                        credential_passphrase="fixture-passphrase-123",
+                        include_credentials=True,
+                        sources=sources,
+                    )
+
+            self.assertTrue(output.is_dir())
+            self.assertEqual(list(output.iterdir()), [])
+            self.assertEqual([p for p in root.iterdir() if p.name.startswith(".bundle-output.bundle-")], [])
+
+    def test_portable_static_ui_and_templates_exist(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        styles_css = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('data-page="portable"', index_html)
+        self.assertIn('id="portable-output"', index_html)
+        self.assertIn('type="password"', index_html)
+        self.assertIn("/api/portable-bundle", app_js)
+        self.assertIn(PORTABLE_BUNDLE_HEADER, app_js)
+        self.assertIn("credential_passphrase", app_js)
+        self.assertIn(".portable-form", styles_css)
+        for name in BASE_OUTPUT_FILENAMES:
+            if name.endswith((".cmd", ".ps1", ".md")) and name != MANIFEST_FILENAME:
+                self.assertTrue((ROOT / "templates" / "portable" / name).is_file(), name)
+
+
+class WebServerPortableBundleTests(unittest.TestCase):
+    def test_portable_bundle_endpoint_requires_confirmation_and_never_writes_during_auth_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sqlite_path = root / "analytics.db"
+            conn = connect(sqlite_path)
+            conn.close()
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("<html></html>", encoding="utf-8")
+            report_path = root / "report.md"
+            report_path.write_text("# report", encoding="utf-8")
+            handler = make_handler(root / "source.db", root / "logs", sqlite_path, report_path, web_root)
+            server = WebUIHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, name="test-webui-portable", daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with mock.patch("devin_token_analytics.webserver.create_portable_bundle") as create_bundle:
+                    create_bundle.return_value = {
+                        "ok": True,
+                        "output_dir": str(root / "out"),
+                        "files": ["devin-tokens.exe"],
+                        "credential_transfer": "created",
+                        "warnings": [],
+                    }
+                    body = json.dumps(
+                        {
+                            "output_dir": str(root / "out"),
+                            "include_credentials": True,
+                            "credential_passphrase": "endpoint-passphrase-123",
+                            "overwrite": False,
+                        }
+                    ).encode("utf-8")
+                    unconfirmed = urllib.request.Request(
+                        f"{url}/api/portable-bundle",
+                        data=body,
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        urllib.request.urlopen(unconfirmed, timeout=3)
+                    self.assertEqual(raised.exception.code, 403)
+                    create_bundle.assert_not_called()
+
+                    confirmed = urllib.request.Request(
+                        f"{url}/api/portable-bundle",
+                        data=body,
+                        method="POST",
+                        headers={
+                            "Content-Type": "application/json",
+                            PORTABLE_BUNDLE_HEADER: PORTABLE_BUNDLE_HEADER_VALUE,
+                        },
+                    )
+                    with urllib.request.urlopen(confirmed, timeout=3) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    self.assertTrue(payload["ok"])
+                    create_bundle.assert_called_once_with(
+                        output_dir=str(root / "out"),
+                        credential_passphrase="endpoint-passphrase-123",
+                        include_credentials=True,
+                        overwrite=False,
+                    )
+
+                    create_bundle.reset_mock()
+                    malformed_body = json.dumps(
+                        {
+                            "output_dir": str(root / "out"),
+                            "include_credentials": "false",
+                            "credential_passphrase": "endpoint-passphrase-123",
+                            "overwrite": False,
+                        }
+                    ).encode("utf-8")
+                    malformed = urllib.request.Request(
+                        f"{url}/api/portable-bundle",
+                        data=malformed_body,
+                        method="POST",
+                        headers={
+                            "Content-Type": "application/json",
+                            PORTABLE_BUNDLE_HEADER: PORTABLE_BUNDLE_HEADER_VALUE,
+                        },
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        urllib.request.urlopen(malformed, timeout=3)
+                    self.assertEqual(raised.exception.code, 400)
+                    create_bundle.assert_not_called()
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
 
 
 class WebServerShutdownTests(unittest.TestCase):
@@ -1125,6 +1370,7 @@ class ReplicationStorageTests(unittest.TestCase):
             r"(^|/)(data|reports)/|"
             r"\.(sqlite3?|db|db-wal|db-shm|sqlite-wal|sqlite-shm|csv)$|"
             r"(^|/)\.env(\.|$)|"
+            r"devin-token-analytics-pg-credentials-transfer\.md$|"
             r"sessions\.db",
             re.IGNORECASE,
         )
@@ -1136,6 +1382,7 @@ class ReplicationStorageTests(unittest.TestCase):
             re.compile(r"pgacl_at_[A-Za-z0-9_-]+"),
         ]
         leaked = []
+        credential_transfer_marker = "BEGIN DEVIN-TOKEN-ANALYTICS-PG-CREDENTIAL-TRANSFER"
         for path in tracked:
             full = ROOT / path
             if not full.is_file() or full.stat().st_size > 2_000_000:
@@ -1144,10 +1391,11 @@ class ReplicationStorageTests(unittest.TestCase):
                 content = full.read_text(encoding="utf-8")
             except (UnicodeDecodeError, OSError):
                 continue
-            for pattern in secret_patterns:
-                if pattern.search(content):
-                    leaked.append(path)
-                    break
+            is_forbidden = any(pattern.search(content) for pattern in secret_patterns)
+            if path.lower().endswith(".md") and credential_transfer_marker in content:
+                is_forbidden = True
+            if is_forbidden:
+                leaked.append(path)
         self.assertEqual(leaked, [], f"tracked files contain secret-shaped strings: {leaked}")
 
     def test_dimension_ui_static_elements_exist(self) -> None:

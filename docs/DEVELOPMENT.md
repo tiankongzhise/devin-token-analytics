@@ -41,6 +41,14 @@ uv run python scripts/webui_service.py stop
 ```bash
 uv run python -m unittest discover -s tests -v
 uv run python -m compileall -q src scripts tests
+cd tools/pg-cred-migrate && go test ./... && go vet ./...
+```
+
+构建 Windows 二进制：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-binary.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-pg-cred-migrate.ps1
 ```
 
 ## 代码约定
@@ -52,6 +60,7 @@ uv run python -m compileall -q src scripts tests
 - 修改 schema 时更新 `db.py`、`pgsql_sync.py`、`docs/ARCHITECTURE.md`、README 数据字典和测试。
 - PostgreSQL DSN 只走 CLI/环境变量/用户级配置，不写仓库；多设备事实只可 upsert，不可用中心数据库替代本地 SQLite 写入路径。
 - PostgreSQL 建库/建角色/授权 SQL 只能作为 `scripts/pgsql/` 中的人工执行资产，应用不得自动执行；日常同步默认不执行 DDL，只有显式 `--pg-manage-schema` 的管理员/迁移 DSN 可做 additive migration。操作步骤见 `docs/POSTGRESQL_SETUP.md`。
+- 便携迁移包的权威模板在 `templates/portable/`；不要手工维护输出目录中的脚本来反向代表源码。修改生成契约时同步更新 `src/devin_token_analytics/portable_bundle.py`、`docs/CR-001-portable-migration-bundle.md`、分发/PostgreSQL 文档和测试。
 
 ## Git 约定
 
@@ -95,3 +104,12 @@ uv run python -m compileall -q src scripts tests
 - PyInstaller 单文件二进制（`devin-tokens.spec`，约 13.9MB）实测：`all` 全流程含真实 pg 同步、`serve` 打包资产字节级一致、确认头停机正常；frozen 模式数据产物落在 exe 旁（便携模式）
 - GitHub 认证走 Windows 凭据 `github-tk` + 仓库本地凭据助手；git 需显式 `HTTPS_PROXY` 环境变量；release v0.1.0 已上传 exe 资产
 - `uv run python -m unittest discover -s tests`（34 tests OK）、`uv run python -m compileall -q src scripts tests`
+
+已在 2026-12-07 跑通（CR-001 便携迁移包）：
+
+- `uv run python -m unittest discover -s tests -v`（43 tests OK）、`uv run python -m compileall -q src scripts tests`
+- `cd tools/pg-cred-migrate && go test -count=1 ./... && go vet ./...`；`scripts/build-pg-cred-migrate.ps1` 与 `scripts/build-binary.ps1` 均通过，`dist\devin-tokens.exe --help` / `dist\pg-cred-migrate.exe --help` smoke 通过
+- frozen `dist\devin-tokens.exe serve` 在隔离目录/高端口验证 WebUI 迁移包 API：loopback + 确认头生成完整包，真实 Go `--passphrase-stdin` 加密导出成功；13 个输出文件、manifest 12 项 SHA256 全部匹配，迁移包无明文凭据字段/口令，输出无 `data/`、`reports/` 或 SQLite 产物，确认头停机成功
+- 生成器单元测试覆盖：overwrite 冲突、无凭据包文件清单、凭据导出失败不留半套生成文件、口令只经 stdin 不进 argv、嵌入式秘密 config 拒绝且不泄漏秘密值、API 类型/确认头失败不调用生成器
+- `uv run devin-tokens all` 正常 pipeline 通过：import 16,639 generations，analyze 10,289 rows，报告生成，PostgreSQL sync ok（push/pull 正常，outbox 按批次继续待推）
+- `C:\Users\tiank\Desktop\temp\temp-sec` 已由生成器重写为规范产物；用户已生成的加密迁移包保留，模板/二进制/manifest hash 复核一致且无隐私运行产物

@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 const state = { data: null, tokenMode: "precise", timeMode: "local", serverStopped: false };
 const SHUTDOWN_HEADER = 'X-Devin-Token-Analytics-Shutdown';
 const SHUTDOWN_HEADER_VALUE = 'confirmed';
+const PORTABLE_BUNDLE_HEADER = 'X-Devin-Token-Analytics-Portable-Bundle';
+const PORTABLE_BUNDLE_HEADER_VALUE = 'confirmed';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -583,6 +585,7 @@ async function shutdownService() {
     button.textContent = '服务已关闭';
     $('sync').disabled = true;
     $('refresh').disabled = true;
+    $('portable-generate').disabled = true;
     return;
   }
 
@@ -617,6 +620,89 @@ async function syncData() {
   }
 }
 
+function portableCredentialStatusText(value) {
+  return {
+    created: '已生成新的加密凭据迁移包',
+    preserved_existing: '保留了输出目录中已有的加密凭据迁移包',
+    not_included: '未包含加密凭据迁移包',
+  }[value] || value || '—';
+}
+
+function updatePortablePassphraseState() {
+  const enabled = $('portable-include-credentials').checked;
+  $('portable-passphrase').disabled = !enabled;
+  $('portable-passphrase-confirm').disabled = !enabled;
+}
+
+function portableResultError(message) {
+  const result = $('portable-result');
+  result.className = 'portable-result error';
+  result.textContent = `生成失败：${message}`;
+}
+
+async function generatePortableBundle(event) {
+  event.preventDefault();
+  const outputDir = $('portable-output').value.trim();
+  const includeCredentials = $('portable-include-credentials').checked;
+  const passphrase = $('portable-passphrase').value;
+  const confirmation = $('portable-passphrase-confirm').value;
+  const overwrite = $('portable-overwrite').checked;
+  const button = $('portable-generate');
+  const result = $('portable-result');
+
+  if (!outputDir) {
+    portableResultError('输出文件夹地址不能为空');
+    return;
+  }
+  if (includeCredentials && passphrase.length < 12) {
+    portableResultError('迁移口令至少需要 12 个字符');
+    return;
+  }
+  if (includeCredentials && passphrase !== confirmation) {
+    portableResultError('两次输入的迁移口令不一致');
+    return;
+  }
+
+  button.disabled = true;
+  button.textContent = '正在生成…';
+  result.className = 'portable-result muted';
+  result.textContent = '正在生成便携迁移包；首次复制二进制和导出加密凭据可能需要几秒…';
+  try {
+    const response = await fetch('/api/portable-bundle', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        [PORTABLE_BUNDLE_HEADER]: PORTABLE_BUNDLE_HEADER_VALUE,
+      },
+      body: JSON.stringify({
+        output_dir: outputDir,
+        include_credentials: includeCredentials,
+        credential_passphrase: includeCredentials ? passphrase : '',
+        overwrite,
+      }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    const files = payload.files || [];
+    const warnings = payload.warnings || [];
+    result.className = 'portable-result ok';
+    result.innerHTML = `<strong>生成完成。</strong><br>输出目录：${esc(payload.output_dir)}<br>凭据迁移包：${esc(portableCredentialStatusText(payload.credential_transfer))}` +
+      (warnings.length ? `<ul>${warnings.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>` : '') +
+      `<details><summary>查看 ${files.length} 个生成文件</summary><ul>${files.map((name) => `<li>${esc(name)}</li>`).join('')}</ul></details>`;
+  } catch (error) {
+    portableResultError(error.message);
+  } finally {
+    $('portable-passphrase').value = '';
+    $('portable-passphrase-confirm').value = '';
+    if (!state.serverStopped) {
+      button.disabled = false;
+      button.textContent = '生成便携迁移包';
+    } else {
+      button.textContent = '服务已关闭';
+    }
+  }
+}
+
 $('refresh').addEventListener('click', load);
 $('sync').addEventListener('click', syncData);
 $('shutdown').addEventListener('click', shutdownService);
@@ -634,6 +720,9 @@ document.querySelectorAll('.tab').forEach((button) => button.addEventListener('c
   document.querySelectorAll('.tab').forEach((x)=>x.classList.toggle('active',x===button));
   document.querySelectorAll('.page').forEach((page)=>page.classList.toggle('hidden',page.id!==`page-${button.dataset.page}`));
 }));
+$('portable-bundle-form').addEventListener('submit', generatePortableBundle);
+$('portable-include-credentials').addEventListener('change', updatePortablePassphraseState);
+updatePortablePassphraseState();
 $('period-type').addEventListener('change',()=>{populatePeriodKeys();loadPeriodAnalysis()});
 $('period-key').addEventListener('change',()=>loadPeriodAnalysis());
 $('dimension-scope').addEventListener('change',renderDimensions);

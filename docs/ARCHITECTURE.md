@@ -13,6 +13,8 @@
 | `report.py` | 中文 Markdown 报告 |
 | `cli.py` | `import` / `analyze` / `report` / `sync` / `all` / `serve` 编排 |
 | `webserver.py` + `web/` | localhost WebUI；JSON API 直接查询 SQLite，前端为原生 HTML/CSS/JS；session 标题仅作运行时显示注释 |
+| `portable_bundle.py` + `templates/portable/` | 生成跨设备便携迁移包；复制构建二进制、非秘密配置、图标和安装模板，写 SHA256 manifest，不复制分析数据 |
+| `tools/pg-cred-migrate/` | 独立零依赖 Go 凭据迁移工具；从 Windows 凭据管理器读取三个分级凭据，生成/导入一次性 AES-256-GCM 加密迁移包 |
 | `scripts/webui_service.py` + `scripts/start-webui.ps1` + `scripts/install-webui-shortcut.ps1` | Windows 后台静默 WebUI 启动、桌面一键快捷方式、状态检查与停止；不产生常驻前台 cmd/PowerShell 窗口 |
 | `scripts/devin_tokens.py` | 源码树开发入口 |
 | `scripts/pgsql/*.sql` | 由管理员手动执行的 PostgreSQL 建库、建角色与正向授权资产；应用不读取或自动执行 |
@@ -96,13 +98,15 @@ Windows 一键入口由两个 PowerShell 脚本组成：用户先运行一次 `s
 
 `POST /api/shutdown` 是 WebUI“关闭服务”按钮和服务管理器共用的优雅停机接口。接口只接受 loopback 客户端，并要求 `X-Devin-Token-Analytics-Shutdown: confirmed` 自定义头；后端先返回响应，再在后台线程调用 `shutdown()`，避免请求处理线程与 `serve_forever()` 死锁。服务使用非 daemon 请求线程，退出前会等待进行中的查询/同步请求结束，降低半途写 SQLite 或报告的风险。该设计保证浏览器标签页关闭与否都不再决定服务生命周期。
 
+`POST /api/portable-bundle` 是「迁移包」页生成便携迁移包的接口。接口只接受 loopback 客户端，并要求 `X-Devin-Token-Analytics-Portable-Bundle: confirmed` 自定义头，降低浏览器跨站表单或脚本误触发风险。请求只包含输出目录、覆盖选项、是否导出凭据和迁移口令；后端校验输出路径、config 无嵌入式秘密、模板和二进制存在，然后调用 `portable_bundle.create_portable_bundle()`。生成器先在输出目录同级的临时目录完成复制、凭据导出和 manifest，再发布已知生成文件，避免生成阶段失败留下半套包。启用凭据导出时，口令不作为进程命令行参数，而是经 stdin 传给 `pg-cred-migrate.exe export --passphrase-stdin`；接口和生成器不得把口令写入日志、SQLite、报告或 manifest。生成输出不包含 `data/`、`reports/` 或 SQLite 分析产物。
+
 ## 安全与隐私
 
 - 只读源数据库；如只读连接失败则复制到临时 snapshot 再读。
 - 不复制源库到仓库。
 - 不把 message content、thinking、tool_calls、session title、登录邮箱、auth token/API key 写入 SQLite、PostgreSQL、报告或其他可提交产物；session title 只允许在 loopback WebUI 响应中临时出现。
 - `devin.unleash.launchFlags`、plan cache 和 desktopShell annotation 中只提取 opaque account/org/user id 与团队显示名；`windsurfAuthStatus` 等认证材料永远不导入。
-- PostgreSQL DSN 只允许来自 CLI、环境变量或被 gitignore 的本地配置；同步错误会脱敏 password/URL credential。数据库密码优先只存 Windows 凭据管理器：`pg_password_credential` 配置凭据 target 标识，`win_cred.read_generic_credential` 在连接时于内存读取用户名/密码并由 `inject_dsn_credentials` percent-encode 注入 `postgresql://` URI；密码不进入配置文件、命令行参数或日志。
+- PostgreSQL DSN 只允许来自 CLI、环境变量或被 gitignore 的本地配置；同步错误会脱敏 password/URL credential。数据库密码优先只存 Windows 凭据管理器：`pg_password_credential` 配置凭据 target 标识，`win_cred.read_generic_credential` 在连接时于内存读取用户名/密码并由 `inject_dsn_credentials` percent-encode 注入 `postgresql://` URI；密码不进入配置文件、命令行参数或日志。跨设备迁移的唯一例外是用户显式生成的一次性口令加密迁移包，包内只存 AES-256-GCM 密文；便携生成器复制 config 前会拒绝带 userinfo/password 或 token 形状的配置。
 - SQLite 数据产物、Markdown 报告和原始快照**不得提交进 git**：虽然不含对话正文，但包含项目路径、session id、设备名和 opaque account id，发布公开仓库前已从历史中清除并由 `test_no_privacy_data_or_secrets_tracked_in_git` 机器强制；`data/`、`reports/` 整体 gitignore。
 
 ## 错误处理与恢复

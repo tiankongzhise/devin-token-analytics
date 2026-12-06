@@ -117,7 +117,7 @@ uv run devin-tokens all \
 
 PostgreSQL 数据库、角色和权限有两种初始化路径：pgacl-preset provisioning 服务（当前部署，一次性 token 签发项目库与分级账号）或管理员手动执行 `scripts/pgsql/` 中的 SQL（自托管后备）。本项目不会自动执行这些 SQL。分级角色是管理员/迁移账号、运行时同步账号（`SELECT/INSERT/UPDATE` + sequence `USAGE`，无 `DELETE`、无 DDL）和只读账号；初始化只包含项目对象的正向授权，不做批量撤销权限，也不触碰其他数据库；严格跨库连接级隔离属于数据库管理员的集群/pg_hba 配置边界。完整步骤见 [docs/POSTGRESQL_SETUP.md](docs/POSTGRESQL_SETUP.md)。
 
-数据库密码只存 Windows 凭据管理器，配置与命令行只出现凭据标识（target 名）；应用连接时在内存读取用户名/密码并注入 DSN。日常同步使用运行时账号凭据标识，写入用户级配置后无需额外参数：
+数据库密码只存 Windows 凭据管理器，配置与命令行只出现凭据标识（target 名）；应用连接时在内存读取用户名/密码并注入 DSN。跨设备迁移时推荐使用 WebUI「迁移包」页生成便携迁移包：填写输出目录和迁移口令后，会生成包含 `devin-tokens.exe`、`pg-cred-migrate.exe`、非秘密 config、安装脚本、图标、manifest 和 AES-256-GCM 加密凭据迁移包的可复制文件夹；口令不作为命令行参数，只经 localhost POST 到本机服务并通过 stdin 传给迁移工具。第二台设备不需要 Python、uv 或项目源码，导入验证后应删除迁移包。完整步骤见 [docs/POSTGRESQL_SETUP.md](docs/POSTGRESQL_SETUP.md)。日常同步使用运行时账号凭据标识，写入用户级配置后无需额外参数：
 
 ```bash
 uv run devin-tokens all
@@ -159,7 +159,7 @@ uv run devin-tokens all --no-pg-sync
 }
 ```
 
-`pg_dsn` 使用 `postgresql://` URI 形式且不含用户名/密码；也可以不用凭据机制、直接放带密码的完整 DSN，但密码绝不得进入仓库。
+`pg_dsn` 使用 `postgresql://` URI 形式且不含用户名/密码；数据库密码只允许存 Windows 凭据管理器并通过 `pg_password_credential` 注入，不要在用户级配置、命令行或文档中直接放带密码的完整 DSN。
 
 设备身份优先使用 `--device-id` / `DEVIN_TOKENS_DEVICE_ID` 覆盖；默认使用 Devin 的 `%APPDATA%/Devin/cli/installation_id`。可选 `--device-label` / `DEVIN_TOKENS_DEVICE_LABEL` 用于显示名。账号归因是本地证据的 best-effort：优先使用 Devin desktopShell 的 session→org 注解；无注解时使用导入时 active account fallback。它用于本地聚合，不应被解读为服务端精确账单归因。多设备日期/周聚合按生成分析设备的本机时区从 epoch 重算；各事实的原始 `finished_at_local` 仅作导入设备观察值保留。
 
