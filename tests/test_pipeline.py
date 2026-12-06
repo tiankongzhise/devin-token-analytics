@@ -30,7 +30,7 @@ from devin_token_analytics.analyze import (
     summarize_models,
 )
 from devin_token_analytics.config import PgSyncConfig, inject_dsn_credentials, resolve_pg_sync_config
-from devin_token_analytics.db import connect, insert_rows, replace_import_data, rows as db_rows, USAGE_EVENT_SCHEMA, RATE_LIMIT_EVENT_SCHEMA
+from devin_token_analytics.db import connect, enqueue_sync_rows, insert_rows, replace_import_data, rows as db_rows, USAGE_EVENT_SCHEMA, RATE_LIMIT_EVENT_SCHEMA
 from devin_token_analytics.identity import (
     NO_ACCOUNT_KEY,
     annotate_fact_rows,
@@ -48,6 +48,7 @@ from devin_token_analytics.pgsql_sync import (
     pg_schema_missing_objects,
     pg_schema_missing_runtime_privileges,
     pull_changes,
+    push_pending,
     sanitize_sync_error,
     sync_once,
     validate_pg_schema,
@@ -787,6 +788,48 @@ class ReplicationStorageTests(unittest.TestCase):
         self.assertEqual(len(values), 1)
         self.assertEqual(len(values[0]), len(USAGE_EVENT_SCHEMA))
 
+    def test_push_pending_preserves_outbox_when_batch_transaction_is_not_committed(self) -> None:
+        class Transaction:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class Cursor:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def executemany(self, sql, values):
+                pass
+
+        class Info:
+            transaction_status = 2
+
+        class FakePg:
+            info = Info()
+            def transaction(self):
+                return Transaction()
+            def cursor(self):
+                return Cursor()
+
+        row = self.usage_row("device-a", "req-uncommitted", 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                insert_rows(conn, "usage_events", [row])
+                with conn:
+                    enqueue_sync_rows(conn, "usage_events", [row])
+                with self.assertRaises(PgSyncError) as raised:
+                    push_pending(conn, FakePg(), PgSyncConfig(dsn="fake", batch_size=10))
+                outbox = db_rows(conn, "SELECT attempts, last_error FROM sync_outbox")
+            finally:
+                conn.close()
+        self.assertIn("did not return to idle", str(raised.exception))
+        self.assertEqual(len(outbox), 1)
+        self.assertEqual(outbox[0]["attempts"], 1)
+        self.assertIn("preserving outbox", outbox[0]["last_error"])
+
     def test_pull_changes_inserts_remote_rows_without_reenqueue_and_rebuilds_episodes(self) -> None:
         class Result:
             def __init__(self, rows):
@@ -905,6 +948,16 @@ class ReplicationStorageTests(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn("credential", message.lower())
         self.assertNotIn("db.invalid:5432/projectdb@", message)
+
+    def test_connect_postgres_uses_autocommit_so_batch_transactions_commit(self) -> None:
+        import psycopg
+
+        sentinel = object()
+        with mock.patch.object(psycopg, "connect", return_value=sentinel) as connect_mock:
+            result = _connect_postgres(PgSyncConfig(dsn="postgresql://db.invalid:5432/projectdb"))
+        self.assertIs(result, sentinel)
+        self.assertEqual(connect_mock.call_args.args[0], "postgresql://db.invalid:5432/projectdb")
+        self.assertIs(connect_mock.call_args.kwargs["autocommit"], True)
 
     def test_pg_schema_readiness_checks_expected_objects(self) -> None:
         class Result:

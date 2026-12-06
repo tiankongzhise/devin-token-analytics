@@ -65,6 +65,22 @@ def sanitize_sync_error(exc: BaseException) -> str:
     return text[:500]
 
 
+def _assert_pg_transaction_committed(pgconn) -> None:
+    status = getattr(getattr(pgconn, "info", None), "transaction_status", None)
+    if status is None:
+        return
+    try:
+        from psycopg.pq import TransactionStatus
+        idle = TransactionStatus.IDLE
+    except ImportError:
+        idle = 0
+    if status != idle:
+        raise PgSyncError(
+            "PostgreSQL upsert batch did not return to idle before outbox acknowledgement "
+            f"(transaction_status={status!r}); preserving outbox for retry"
+        )
+
+
 def _quote_ident(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
@@ -119,7 +135,7 @@ def _connect_postgres(config: PgSyncConfig):
             dsn = inject_dsn_credentials(dsn, credential.get("username") or "", credential.get("password") or "")
         except ValueError as exc:
             raise PgSyncError(f"cannot inject Windows credential into PostgreSQL DSN: {exc}") from exc
-    return psycopg.connect(dsn, connect_timeout=5, row_factory=dict_row)
+    return psycopg.connect(dsn, connect_timeout=5, row_factory=dict_row, autocommit=True)
 
 
 def ensure_pg_schema(pgconn, schema: str) -> None:
@@ -366,6 +382,7 @@ def push_pending(sqlite_conn: sqlite3.Connection, pgconn, config: PgSyncConfig) 
             try:
                 with pgconn.transaction():
                     pushed[table] += _upsert_pg_rows(pgconn, schema, table, rows)
+                _assert_pg_transaction_committed(pgconn)
             except Exception as exc:
                 _mark_outbox_error(sqlite_conn, outbox_keys, sanitize_sync_error(exc))
                 raise

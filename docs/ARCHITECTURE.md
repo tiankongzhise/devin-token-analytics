@@ -66,7 +66,7 @@ reports/devin_token_report.md + localhost WebUI
 PostgreSQL 不是同步写入依赖；本机 SQLite 永远先成功落盘。同步协议只包含不可变事实与维度元数据的 upsert，不传播删除：
 
 1. 本机事实写入 `sync_outbox`，`sync`/`all`/WebUI worker 批量读取；
-2. 推送端在中心 schema 中执行 `INSERT ... ON CONFLICT DO UPDATE`，中心 `sync_seq` 来自共享 sequence；
+2. 推送端在中心 schema 中执行 `INSERT ... ON CONFLICT DO UPDATE`，中心 `sync_seq` 来自共享 sequence；PostgreSQL 连接必须启用 autocommit，只有每个 upsert batch 的 `conn.transaction()` 是显式事务，避免 readiness SELECT 留下隐式外层事务而把推送降级成不会提交的 savepoint；只有连接在 batch 结束后回到 idle 才允许删除对应 outbox，否则保留并重试；
 3. 拉取端保存 `pg_last_pull_seq`，按表拉取大于水位的行，并回退 `pull_overlap_seq` 条作为 overlap，缓解 sequence 分配顺序与事务可见性不完全一致的问题；
 4. 首次拉取或显式 `--full-pg-sync` 会全 key 对账；默认按 `DEVIN_TOKENS_PG_SYNC_FULL_RECONCILE_SECONDS` 周期对账。对账只补缺/重发，不删除任何一侧数据；
 5. 被拉取的远端行不会重新进入 outbox，避免复制风暴；只有本机新观察到的事实才会上行；

@@ -86,6 +86,7 @@ uv run python -m compileall -q src scripts tests
 - `uv run devin-tokens sync`（用户级配置 app 凭据标识，`pg_schema=public`）：最小权限运行时账号 readiness 检查通过，反复运行直至 outbox backlog 清零（pending=0）
 - 实测权限矩阵：admin 全权限+schema CREATE；app 复制表 SELECT/INSERT/UPDATE、无 DELETE、sequence USAGE 有、无 schema CREATE；readonly 仅 SELECT——与最小权限设计一致
 - 注意：pgacl-preset contract 只承诺 custom 账号对 admin 之后新建表的 default privileges，sequence USAGE 实测有效但未在 contract 显式承诺；重新 provisioning 后必须重新验证
+- 2026-12-06 事务回归修复：psycopg 默认非 autocommit 时，readiness SELECT 会留下隐式外层事务，使 upsert batch 实际只是 savepoint，连接关闭后中心表 rollback 但 sequence 与本地水位仍前进；已改为连接级 `autocommit=True`，并用真实库复核本地/远端 key set 完全一致后重启 WebUI worker
 
 已在 2026-12-06 完成公开发版（v0.1.0）：
 
