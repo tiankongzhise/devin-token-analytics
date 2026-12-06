@@ -70,15 +70,20 @@ def write_markdown_report(
     projects = db_rows(conn, "SELECT * FROM summary_project")
     models = db_rows(conn, "SELECT * FROM summary_model")
     sessions = db_rows(conn, "SELECT * FROM summary_session")
-    daily = db_rows(conn, "SELECT * FROM usage_daily ORDER BY period_key")
-    weekly = db_rows(conn, "SELECT * FROM usage_weekly ORDER BY period_key")
-    monthly = db_rows(conn, "SELECT * FROM usage_monthly ORDER BY period_key")
+    devices = db_rows(conn, "SELECT * FROM summary_device")
+    accounts = db_rows(conn, "SELECT * FROM summary_account")
+    device_accounts = db_rows(conn, "SELECT * FROM summary_device_account")
+    daily = db_rows(conn, "SELECT * FROM usage_daily ORDER BY period_key DESC")
+    weekly = db_rows(conn, "SELECT * FROM usage_weekly ORDER BY period_key DESC")
+    monthly = db_rows(conn, "SELECT * FROM usage_monthly ORDER BY period_key DESC")
     hourly = db_rows(conn, "SELECT * FROM usage_hourly ORDER BY bucket_epoch")
     project_minute = db_rows(conn, "SELECT * FROM usage_project_minute ORDER BY bucket_epoch")
     comparisons = db_rows(conn, "SELECT * FROM period_comparisons ORDER BY period_type, period_key")
     episodes = db_rows(conn, "SELECT * FROM rate_limit_episodes ORDER BY first_seen_epoch")
     recovery = db_rows(conn, "SELECT * FROM rate_limit_recovery ORDER BY first_hit_epoch, model_scope")
     limit_windows = db_rows(conn, "SELECT * FROM rate_limit_windows ORDER BY hit_epoch")
+    usage_quota_episodes = db_rows(conn, "SELECT * FROM usage_quota_episodes ORDER BY first_seen_epoch")
+    usage_quota_windows = db_rows(conn, "SELECT * FROM usage_quota_windows ORDER BY hit_epoch, window_type")
 
     target = context.get("target_episode") or (episodes[-1] if episodes else None)
     limit_epoch = context.get("limit_epoch")
@@ -94,9 +99,9 @@ def write_markdown_report(
 
     lines.append("## 1. 数据口径")
     lines.append("")
-    lines.append("- 数据源：Devin 本地 `sessions.db` 的 assistant generation metrics，以及 `cli/logs` 中的 free model rate limit 日志。")
-    lines.append("- 隐私处理：不导出用户 prompt、assistant 正文、工具输入/输出、会话标题或仓库文件内容；SQLite 中仅保留 token、时间、模型、会话 id 与项目路径。")
-    lines.append("- 去重：同一次 API generation 在 Devin 消息树中可能被渲染/分支/重建复制多次；本报告按全局 `request_id` 去重，并保留最早持久化记录。")
+    lines.append("- 数据源：Devin 本地 `sessions.db` 的 assistant generation metrics，以及 `cli/logs` 中的 free model rate limit 日志与付费 usage quota 日志。")
+    lines.append("- 隐私处理：SQLite 与本报告不写入用户 prompt、assistant 正文、工具输入/输出、会话标题或仓库文件内容；会话标题只在 localhost WebUI 当次响应中临时映射，SQLite 中仅保留 token、时间、模型、会话 id 与项目路径。")
+    lines.append("- 去重与多设备：同一次 API generation 在 Devin 消息树中可能被复制多次；本报告先在单设备内按 `request_id` 去重，再用 `device_id + request_id` 生成全局事实 key。配置 PostgreSQL 后，各设备只上行/下行这些隐私安全事实，本地 SQLite 最终汇聚全部设备。")
     lines.append("- 口径：`context_input_tokens = input_tokens + cache_read_tokens + cache_creation_tokens`；`total_tokens = context_input_tokens + output_tokens`。")
     lines.append("- 时间：报告表格使用本机本地时间；SQLite 同时保存 UTC ISO 时间与 Unix epoch。")
     lines.append("- `input_tokens` 在表中称为“普通输入/写入”；`cache_creation_tokens` 单独称为“缓存写入”。二者不是同一列。SWE 系列目前该字段基本为 `null`，因此表中的缓存写入只是“已上报部分”，不能证明实际缓存写入为零。")
@@ -110,13 +115,18 @@ def write_markdown_report(
                 ["去重移除的复制行", fmt_int(import_stats.get("duplicate_rows_removed"))],
                 ["usage 数值冲突的 generation", fmt_int(import_stats.get("usage_conflicts"))],
                 ["context 公式不一致行", fmt_int(import_stats.get("formula_mismatches"))],
+                ["付费 usage quota 日志事件", fmt_int(import_stats.get("usage_quota_rows"))],
                 ["源数据库大小", f"{import_stats.get('source_db_size', 0) / 1024 / 1024:.1f} MiB"],
             ],
         )
     )
     lines.append("")
 
-    lines.append("## 2. Free model rate limit 判定")
+    lines.append("## 2. 两类相互独立的限额：free rate limit 与付费 usage quota")
+    lines.append("")
+    lines.append("这两类限额不能混算：free model rate limit 只按免费 SWE 系列 generation 做窗口/恢复分析；付费 usage quota 只按付费 Claude 系列 generation 做用量窗口分析。`compactor` 和未知模型不归因到任一限额系统。")
+    lines.append("")
+    lines.append("### Free model rate limit")
     lines.append("")
     if target:
         lines.append(
@@ -176,7 +186,46 @@ def write_markdown_report(
         lines.append("未在已扫描日志中发现 `Reached free model rate limit` 事件；以下窗口以最新 usage event 代替限额点。")
     lines.append("")
 
-    lines.append("## 3. 两次限额间隔与恢复速率估算")
+    lines.append("### 付费 usage quota")
+    lines.append("")
+    if usage_quota_episodes:
+        quota_rows = [
+            [
+                row["first_seen_local"],
+                row["quota_period"],
+                fmt_int(row["event_count"]),
+                row.get("session_ids") or "—",
+                row.get("message") or "—",
+            ]
+            for row in usage_quota_episodes
+        ]
+        lines.append(md_table(["首次命中（本地）", "quota 类型", "日志事件数", "关联 session", "原始错误"], quota_rows))
+        lines.append("")
+        window_rows = []
+        for row in usage_quota_windows:
+            wanted = (
+                (row["quota_period"] == "daily" and row["window_type"] in {"rolling_24h", "calendar_day"})
+                or (row["quota_period"] == "weekly" and row["window_type"] in {"rolling_7d", "calendar_week"})
+            )
+            if not wanted:
+                continue
+            window_rows.append([
+                row["hit_local"],
+                row["quota_period"],
+                row["window_type"],
+                fmt_int(row["generations"]),
+                fmt_int(row["context_input_tokens"]),
+                fmt_int(row["output_tokens"]),
+                fmt_int(row["total_tokens"]),
+            ])
+        lines.append(md_table(["命中时间", "quota", "对照窗口", "gen", "上下文输入", "输出", "paid total"], window_rows))
+        lines.append("")
+        lines.append("注意：付费 quota 日志没有提供 reset 时间或官方周期边界；上表只统计 paid Claude generation 在滚动/本地日历对照窗口内的用量，不能视为厂商账单或官方配额口径。")
+    else:
+        lines.append("未在已扫描日志中发现 `usage quota has been exhausted` 事件。")
+    lines.append("")
+
+    lines.append("## 3. 两次免费限额间隔与恢复速率估算")
     lines.append("")
     if recovery:
         interval_rows = []
@@ -203,7 +252,7 @@ def write_markdown_report(
         for row in recovery:
             token_rows.append(
                 [
-                    "全部模型" if row["model_scope"] == "all" else row["model_scope"],
+                    "全部免费模型" if row["model_scope"] == "free_models" else row["model_scope"],
                     fmt_int(row["window_generations"]),
                     fmt_int(row["window_input_tokens"]),
                     fmt_int(row["window_output_tokens"]),
@@ -245,17 +294,20 @@ def write_markdown_report(
         lines.append("当前只发现一个限额 episode，尚不能计算两次限额间隔与恢复速率。")
     lines.append("")
 
-    lines.append("## 4. 核心结果：今天、截至限额、最近 24 小时")
+    lines.append("## 4. 核心结果：今天（自然日）、限额日、最近 24 小时")
+    lines.append("")
+    lines.append("说明：“今天”指生成报告时的本机自然日；“限额日”指最近一次 free model rate limit 所在自然日。若今天没有触发限额，二者是不同日期。")
     lines.append("")
     scope_order = [
+        "current_day_all",
+        "current_day_free",
+        "current_day_paid",
         "today_through_limit_all",
-        "today_through_limit_swe_2_1_max",
         "trailing_24h_to_limit_all",
-        "trailing_24h_to_limit_swe_2_1_max",
         "today_full_all",
-        "today_full_swe_2_1_max",
         "all_history_all",
-        "all_history_swe_2_1_max",
+        "all_history_free",
+        "all_history_paid",
     ]
     scope_table_rows = []
     for scope in scope_order:
@@ -284,7 +336,7 @@ def write_markdown_report(
     )
     lines.append("")
     if trailing_scope:
-        lines.append("### 首次限额前 24 小时的分布（全部模型）")
+        lines.append("### 首次免费限额前 24 小时的分布（全部免费 SWE）")
         lines.append("")
         lines.append(
             md_table(
@@ -301,90 +353,179 @@ def write_markdown_report(
         )
         lines.append("")
 
-    lines.append("## 5. 项目、模型与会话分布（首次限额前 24 小时）")
-    lines.append("")
-    scope_name = "trailing_24h_to_limit_all"
-    selected_projects = [row for row in projects if row["scope"] == scope_name]
-    selected_models = [row for row in models if row["scope"] == scope_name]
-    selected_sessions = [row for row in sessions if row["scope"] == scope_name]
-    denominator = trailing_scope.get("total_tokens") or 0
+    def append_distribution(title: str, scope_name: str) -> None:
+        selected_projects = [row for row in projects if row["scope"] == scope_name]
+        selected_models = [row for row in models if row["scope"] == scope_name]
+        selected_sessions = [row for row in sessions if row["scope"] == scope_name]
+        scope_summary = smap.get(scope_name, {})
+        denominator = scope_summary.get("total_tokens") or 0
 
-    project_rows = []
-    for row in _top(selected_projects, count=12):
-        share = row["total_tokens"] / denominator if denominator else None
-        project_rows.append(
-            [
-                row["project_name"],
-                fmt_int(row["total_tokens"]),
-                fmt_share(share),
-                fmt_int(row["generations"]),
-                fmt_int(row["input_tokens"]),
-                fmt_int(row["output_tokens"]),
-                fmt_int(row["cache_read_tokens"]),
-                fmt_int(row["cache_creation_tokens"]),
-                fmt_share(row["cache_read_share"]),
-                fmt_float(row["avg_output_tps"]),
-                fmt_float(row.get("peak_minute_total_tps")),
-                row.get("peak_minute_local") or "—",
-            ]
+        lines.append(f"### {title}")
+        lines.append("")
+        if scope_summary.get("start_local") and scope_summary.get("end_local"):
+            lines.append(f"窗口：`{scope_summary['start_local']}` → `{scope_summary['end_local']}`。")
+            lines.append("")
+
+        project_rows = []
+        for row in _top(selected_projects, count=12):
+            share = row["total_tokens"] / denominator if denominator else None
+            project_rows.append(
+                [
+                    row["project_name"],
+                    fmt_int(row["total_tokens"]),
+                    fmt_share(share),
+                    fmt_int(row["generations"]),
+                    fmt_int(row["input_tokens"]),
+                    fmt_int(row["output_tokens"]),
+                    fmt_int(row["cache_read_tokens"]),
+                    fmt_int(row["cache_creation_tokens"]),
+                    fmt_share(row["cache_read_share"]),
+                    fmt_float(row["avg_output_tps"]),
+                    fmt_float(row.get("peak_minute_total_tps")),
+                    row.get("peak_minute_local") or "—",
+                ]
+            )
+        lines.append("#### 按项目")
+        lines.append("")
+        lines.append(
+            md_table(
+                ["项目", "total", "占比", "gen", "输入", "输出", "缓存读", "缓存写(已报)", "缓存读率", "平均输出 tok/s", "峰值分钟 total tok/s", "峰值分钟"],
+                project_rows,
+            )
         )
-    lines.append("### 按项目")
+        lines.append("")
+
+        model_rows = []
+        for row in _top(selected_models, count=10):
+            share = row["total_tokens"] / denominator if denominator else None
+            model_rows.append(
+                [
+                    row["generation_model"],
+                    fmt_int(row["total_tokens"]),
+                    fmt_share(share),
+                    fmt_int(row["generations"]),
+                    fmt_int(row["input_tokens"]),
+                    fmt_int(row["output_tokens"]),
+                    fmt_int(row["cache_read_tokens"]),
+                    fmt_int(row["cache_creation_tokens"]),
+                    fmt_share(row["cache_read_share"]),
+                    fmt_float(row["avg_output_tps"]),
+                    fmt_float(row["p95_total_time_ms"], 0),
+                ]
+            )
+        lines.append("#### 按 generation_model")
+        lines.append("")
+        lines.append(
+            md_table(
+                ["模型", "total", "占比", "gen", "输入", "输出", "缓存读", "缓存写(已报)", "缓存读率", "平均输出 tok/s", "p95 时长 ms"],
+                model_rows,
+            )
+        )
+        lines.append("")
+
+        session_rows = []
+        for row in _top(selected_sessions, count=10):
+            share = row["total_tokens"] / denominator if denominator else None
+            session_rows.append(
+                [
+                    row["session_id"],
+                    row["project_name"],
+                    row.get("models") or "—",
+                    fmt_int(row["total_tokens"]),
+                    fmt_share(share),
+                    fmt_int(row["generations"]),
+                    fmt_share(row["cache_read_share"]),
+                    fmt_float(row["avg_output_tps"]),
+                ]
+            )
+        lines.append("#### 按 session（Top 10）")
+        lines.append("")
+        lines.append(md_table(["session", "项目", "模型", "total", "占比", "gen", "缓存读率", "平均输出 tok/s"], session_rows))
+        lines.append("")
+
+    lines.append("## 5. 设备、账号、项目、模型与会话分布")
     lines.append("")
-    lines.append(
-        md_table(
-            ["项目", "total", "占比", "gen", "输入", "输出", "缓存读", "缓存写(已报)", "缓存读率", "平均输出 tok/s", "峰值分钟 total tok/s", "峰值分钟"],
-            project_rows,
-        )
-    )
+    lines.append("Markdown 报告为避免持久化会话标题，session 列保留内部 id；localhost WebUI 的 Session Top 会在运行时映射为用户可见标题。账号显示为 opaque id/团队名，不写入登录邮箱。")
     lines.append("")
 
-    model_rows = []
-    for row in _top(selected_models, count=10):
-        share = row["total_tokens"] / denominator if denominator else None
-        model_rows.append(
-            [
-                row["generation_model"],
-                fmt_int(row["total_tokens"]),
-                fmt_share(share),
-                fmt_int(row["generations"]),
-                fmt_int(row["input_tokens"]),
-                fmt_int(row["output_tokens"]),
-                fmt_int(row["cache_read_tokens"]),
-                fmt_int(row["cache_creation_tokens"]),
-                fmt_share(row["cache_read_share"]),
-                fmt_float(row["avg_output_tps"]),
-                fmt_float(row["p95_total_time_ms"], 0),
-            ]
-        )
-    lines.append("### 按 generation_model")
-    lines.append("")
-    lines.append(
-        md_table(
-            ["模型", "total", "占比", "gen", "输入", "输出", "缓存读", "缓存写(已报)", "缓存读率", "平均输出 tok/s", "p95 时长 ms"],
-            model_rows,
-        )
-    )
-    lines.append("")
+    def append_dimension_tables() -> None:
+        for scope_name, title in (("current_day_all", "今天（自然日）"), ("all_history_all", "全部已导入历史")):
+            device_rows = [row for row in devices if row.get("scope") == scope_name]
+            account_rows = [row for row in accounts if row.get("scope") == scope_name]
+            cross_rows = [row for row in device_accounts if row.get("scope") == scope_name]
+            lines.append(f"### 设备 / 账号聚合：{title}")
+            lines.append("")
+            lines.append("#### 按设备")
+            lines.append("")
+            lines.append(
+                md_table(
+                    ["设备", "设备 id", "total", "gen", "session", "账号数", "输入", "输出", "缓存读", "最近 generation"],
+                    [
+                        [
+                            row.get("device_label") or row.get("device_id"),
+                            row.get("device_id"),
+                            fmt_int(row.get("total_tokens")),
+                            fmt_int(row.get("generations")),
+                            fmt_int(row.get("sessions")),
+                            fmt_int(row.get("accounts")),
+                            fmt_int(row.get("input_tokens")),
+                            fmt_int(row.get("output_tokens")),
+                            fmt_int(row.get("cache_read_tokens")),
+                            row.get("last_finished_at_local") or "—",
+                        ]
+                        for row in _top(device_rows, count=20)
+                    ],
+                )
+            )
+            lines.append("")
+            lines.append("#### 按账号")
+            lines.append("")
+            lines.append(
+                md_table(
+                    ["账号", "账号 key", "total", "gen", "session", "设备数", "输入", "输出", "缓存读", "最近 generation"],
+                    [
+                        [
+                            row.get("account_label") or row.get("account_key"),
+                            row.get("account_key"),
+                            fmt_int(row.get("total_tokens")),
+                            fmt_int(row.get("generations")),
+                            fmt_int(row.get("sessions")),
+                            fmt_int(row.get("devices")),
+                            fmt_int(row.get("input_tokens")),
+                            fmt_int(row.get("output_tokens")),
+                            fmt_int(row.get("cache_read_tokens")),
+                            row.get("last_finished_at_local") or "—",
+                        ]
+                        for row in _top(account_rows, count=20)
+                    ],
+                )
+            )
+            lines.append("")
+            lines.append("#### 设备 × 账号")
+            lines.append("")
+            lines.append(
+                md_table(
+                    ["设备", "账号", "total", "gen", "session", "输入", "输出", "缓存读"],
+                    [
+                        [
+                            row.get("device_label") or row.get("device_id"),
+                            row.get("account_label") or row.get("account_key"),
+                            fmt_int(row.get("total_tokens")),
+                            fmt_int(row.get("generations")),
+                            fmt_int(row.get("sessions")),
+                            fmt_int(row.get("input_tokens")),
+                            fmt_int(row.get("output_tokens")),
+                            fmt_int(row.get("cache_read_tokens")),
+                        ]
+                        for row in _top(cross_rows, count=20)
+                    ],
+                )
+            )
+            lines.append("")
 
-    session_rows = []
-    for row in _top(selected_sessions, count=10):
-        share = row["total_tokens"] / denominator if denominator else None
-        session_rows.append(
-            [
-                row["session_id"],
-                row["project_name"],
-                row.get("models") or "—",
-                fmt_int(row["total_tokens"]),
-                fmt_share(share),
-                fmt_int(row["generations"]),
-                fmt_share(row["cache_read_share"]),
-                fmt_float(row["avg_output_tps"]),
-            ]
-        )
-    lines.append("### 按 session（Top 10）")
-    lines.append("")
-    lines.append(md_table(["session", "项目", "模型", "total", "占比", "gen", "缓存读率", "平均输出 tok/s"], session_rows))
-    lines.append("")
+    append_dimension_tables()
+    append_distribution("今天（自然日）", "current_day_all")
+    append_distribution("首次限额前 24 小时", "trailing_24h_to_limit_all")
 
     lines.append("## 6. 速率分析")
     lines.append("")
@@ -526,16 +667,19 @@ def write_markdown_report(
         md_table(
             ["表", "内容"],
             [
-                ["usage_events", "按 request_id 去重后的 generation 明细；无 prompt/正文/工具内容"],
+                ["usage_events", "单设备按 request_id 去重后的 generation 明细；event_key 绑定 device_id，含账号归因；无 prompt/正文/工具内容"],
+                ["devices / accounts", "设备与账号维度元数据；账号标签默认去除邮箱"],
+                ["summary_device / summary_account / summary_device_account", "各口径下按设备、按账号、按设备×账号聚合"],
                 ["rate_limit_events", "逐条 rate limit 日志证据"],
                 ["rate_limit_episodes", "按 reset 时间折叠后的限额事件"],
-                ["summary_scopes", "今天截至限额、限额前 24h、今天全量、全部历史等核心口径"],
+                ["summary_scopes", "今天（自然日）、限额日截至限额、限额前 24h、限额日全量、全部历史等核心口径"],
                 ["summary_project / summary_model / summary_session", "各口径下项目、模型、会话分布"],
                 ["usage_daily / usage_weekly / usage_monthly", "零填充的日/周/月汇总"],
                 ["usage_hourly / usage_minute / usage_project_minute", "小时、分钟、项目分钟速率序列"],
                 ["period_comparisons", "日/周/月环比、周同比与年同比字段"],
                 ["rate_limit_recovery", "相邻两次限额的间隔、reset后消耗、单窗口/滑动平滑恢复速率"],
-                ["rate_limit_windows", "每次限额命中时的滚动24h与自然日累计对照"],
+                ["rate_limit_windows", "每次免费限额命中时的滚动24h与自然日累计对照（仅免费 SWE）"],
+                ["usage_quota_events / usage_quota_episodes / usage_quota_windows", "付费 usage quota 日志、折叠事件与付费 Claude 用量对照窗口"],
                 ["import_runs", "每次导入的行数、去重、数据质量与源文件元数据"],
             ],
         )
@@ -547,6 +691,7 @@ def write_markdown_report(
     lines.append("2. 限额日志没有模型名，也不能直接证明限额阈值；只能用错误时间和限额前成功 generation 推断触发点。两次限额恢复速率是按“reset后完成的 generation 恰好耗尽恢复额度”这一近似假设折算的等效速率；服务端可能按模型、请求数或隐藏权重计费，因此它不是官方配额恢复速率。")
     lines.append("3. Devin 消息树存在复制行；已经按 `request_id` 去重。若同一请求在服务端重试但客户端未落 metrics，则本地数据无法观测。")
     lines.append("4. 速率桶按 generation 完成时间归因，不会把长 generation 跨分钟摊分；因此分钟峰值适合比较负载热点，不是严格实时流量曲线。")
+    lines.append("5. 账号归因是本地证据的 best-effort：优先使用 Devin desktopShell 的 session→org 注解；没有注解的新 session 使用导入时 active account fallback。Devin 本地数据不能可靠区分同一 org 下不同登录用户的历史切换。跨设备周期表按生成报告设备的本机时区重算 epoch；各设备的 `finished_at_local` 仍是原始观察时区。")
     lines.append("")
 
     report_path.write_text("\n".join(lines), encoding="utf-8")

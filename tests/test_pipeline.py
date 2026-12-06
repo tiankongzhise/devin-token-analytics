@@ -1,19 +1,74 @@
 from __future__ import annotations
 
+from datetime import date
+import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from devin_token_analytics.analyze import aggregate_events, build_period_comparisons, build_period_usage, build_rate_limit_recovery
-from devin_token_analytics.extract import extract_rate_limit_events, extract_usage_events
-from devin_token_analytics.timeutil import parse_iso_utc
+from devin_token_analytics.analyze import (
+    aggregate_events,
+    build_period_comparisons,
+    build_period_usage,
+    build_rate_limit_recovery,
+    build_scope_definitions,
+    build_usage_quota_windows,
+    summarize_accounts,
+    summarize_device_accounts,
+    summarize_devices,
+    summarize_models,
+)
+from devin_token_analytics.config import PgSyncConfig, inject_dsn_credentials, resolve_pg_sync_config
+from devin_token_analytics.db import connect, insert_rows, replace_import_data, rows as db_rows, USAGE_EVENT_SCHEMA, RATE_LIMIT_EVENT_SCHEMA
+from devin_token_analytics.identity import (
+    NO_ACCOUNT_KEY,
+    annotate_fact_rows,
+    build_identity_context,
+    stable_event_key,
+)
+from devin_token_analytics.pgsql_sync import (
+    PG_TABLE_NAMES,
+    PUSH_ORDER,
+    PgSyncError,
+    _connect_postgres,
+    _sqlite_columns,
+    _upsert_pg_rows,
+    get_sync_status,
+    pg_schema_missing_objects,
+    pg_schema_missing_runtime_privileges,
+    pull_changes,
+    sanitize_sync_error,
+    sync_once,
+    validate_pg_schema,
+)
+from devin_token_analytics.extract import (
+    extract_rate_limit_events,
+    extract_usage_events,
+    extract_usage_quota_events,
+    read_session_titles,
+)
+from devin_token_analytics.timeutil import local_day_start_epoch, parse_iso_utc
 from devin_token_analytics.periods import reference_specs, shift_months_clamped
+from devin_token_analytics.report import write_markdown_report
+from devin_token_analytics.webserver import (
+    SHUTDOWN_HEADER,
+    SHUTDOWN_HEADER_VALUE,
+    WEBUI_SERVICE_NAME,
+    WebUIHTTPServer,
+    _query_dashboard,
+    make_handler,
+)
 
 
 def assistant_message(request_id: str, output: int = 10, input_tokens: int = 20) -> str:
@@ -44,17 +99,206 @@ def assistant_message(request_id: str, output: int = 10, input_tokens: int = 20)
     )
 
 
+class PresentationOrderingTests(unittest.TestCase):
+    def test_period_usage_presentations_are_newest_first(self) -> None:
+        fixtures = {
+            "daily": ("usage_daily", ["2026-11-28", "2026-11-29", "2026-11-30"]),
+            "weekly": ("usage_weekly", ["2026-W46", "2026-W47", "2026-W48"]),
+            "monthly": ("usage_monthly", ["2026-09", "2026-10", "2026-11"]),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                for table, keys in fixtures.values():
+                    for index, key in enumerate(keys):
+                        start_epoch = (index + 1) * 100
+                        conn.execute(
+                            f'INSERT INTO "{table}" (period_key, period_start_local, period_end_local, period_start_epoch, period_end_epoch, is_partial) VALUES (?,?,?,?,?,?)',
+                            (key, key, key, start_epoch, start_epoch + 1, 0),
+                        )
+                payload = _query_dashboard(conn)
+                report_path = Path(tmp) / "report.md"
+                write_markdown_report(conn, report_path, {}, {})
+                report_text = report_path.read_text(encoding="utf-8")
+            finally:
+                conn.close()
+
+        for api_key, (_, keys) in fixtures.items():
+            self.assertEqual(
+                [row["period_key"] for row in payload[api_key]],
+                list(reversed(keys)),
+                f"{api_key} should be sorted newest-first",
+            )
+
+        report_sections = {
+            "daily": ("### 按日", "### 按 ISO 周"),
+            "weekly": ("### 按 ISO 周", "### 按月"),
+            "monthly": ("### 按月", "## 8. 同环比分析"),
+        }
+        for api_key, (_, keys) in fixtures.items():
+            start_heading, end_heading = report_sections[api_key]
+            section = report_text.split(start_heading, 1)[1].split(end_heading, 1)[0]
+            positions = [section.index(key) for key in reversed(keys)]
+            self.assertEqual(positions, sorted(positions), f"report {api_key} should be sorted newest-first")
+
+
+class PowerShellLauncherTests(unittest.TestCase):
+    def test_hidden_launcher_and_shortcut_installer_scripts(self) -> None:
+        start_script = (ROOT / "scripts" / "start-webui.ps1").read_text(encoding="utf-8-sig")
+        installer_script = (ROOT / "scripts" / "install-webui-shortcut.ps1").read_text(encoding="utf-8-sig")
+
+        self.assertIn("webui_service.py", start_script)
+        self.assertIn("pythonw.exe", start_script)
+        self.assertIn("--no-browser", start_script)
+        self.assertIn("$process.WaitForExit()", start_script)
+        self.assertNotIn("-Wait -PassThru", start_script)
+
+        self.assertIn("[Environment]::GetFolderPath('Desktop')", installer_script)
+        self.assertIn("WScript.Shell", installer_script)
+        self.assertIn("-WindowStyle Hidden", installer_script)
+        self.assertIn("-ExecutionPolicy Bypass", installer_script)
+        self.assertIn("Devin Token WebUI.lnk", installer_script)
+        self.assertIn("assets\\icon.ico", installer_script)
+        self.assertIn("$shortcut.IconLocation = $IconLocation", installer_script)
+        self.assertTrue((ROOT / "assets" / "icon.ico").is_file())
+        self.assertFalse((ROOT / "start-webui-hidden.vbs").exists())
+
+
+class WebServerShutdownTests(unittest.TestCase):
+    def test_static_ui_contains_shutdown_control(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="shutdown"', index_html)
+        self.assertIn("关闭服务", index_html)
+        self.assertIn("/api/shutdown", app_js)
+        self.assertIn(SHUTDOWN_HEADER, app_js)
+        self.assertIn("shutdownService", app_js)
+
+    def test_shutdown_endpoint_requires_confirmation_and_stops_server(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sqlite_path = root / "analytics.db"
+            conn = connect(sqlite_path)
+            conn.close()
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("<html></html>", encoding="utf-8")
+            report_path = root / "report.md"
+            report_path.write_text("# report", encoding="utf-8")
+            handler = make_handler(root / "source.db", root / "logs", sqlite_path, report_path, web_root)
+            server = WebUIHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, name="test-webui", daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with urllib.request.urlopen(f"{url}/api/server-info", timeout=3) as response:
+                    info = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(info["service"], WEBUI_SERVICE_NAME)
+                self.assertEqual(info["port"], server.server_port)
+
+                service_spec = importlib.util.spec_from_file_location("webui_service", ROOT / "scripts" / "webui_service.py")
+                self.assertIsNotNone(service_spec)
+                self.assertIsNotNone(service_spec.loader)
+                service = importlib.util.module_from_spec(service_spec)
+                service_spec.loader.exec_module(service)
+                probe_state, probe_payload = service.probe_server("127.0.0.1", server.server_port)
+                self.assertEqual(probe_state, "running")
+                self.assertEqual(probe_payload["service"], WEBUI_SERVICE_NAME)
+
+                unconfirmed = urllib.request.Request(f"{url}/api/shutdown", data=b"{}", method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(unconfirmed, timeout=3)
+                self.assertEqual(raised.exception.code, 403)
+                self.assertTrue(thread.is_alive())
+
+                confirmed = urllib.request.Request(
+                    f"{url}/api/shutdown",
+                    data=b"{}",
+                    method="POST",
+                    headers={SHUTDOWN_HEADER: SHUTDOWN_HEADER_VALUE},
+                )
+                with urllib.request.urlopen(confirmed, timeout=3) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(payload["ok"])
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+            finally:
+                if thread.is_alive():
+                    server.shutdown()
+                    thread.join(timeout=3)
+                server.server_close()
+
+
+class WebServerSessionTitleTests(unittest.TestCase):
+    def test_static_ui_uses_user_visible_session_title(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        styles_css = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("标题实时读取不落盘", index_html)
+        self.assertIn("sessionDisplayCell", app_js)
+        self.assertIn("session_title", app_js)
+        self.assertIn("session 标题", app_js)
+        self.assertIn(".session-cell", styles_css)
+
+    def test_dashboard_annotates_loopback_titles_without_replacing_session_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path = root / "source.db"
+            source = sqlite3.connect(source_path)
+            source.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, model TEXT NOT NULL, title TEXT)")
+            source.execute("INSERT INTO sessions VALUES ('session-a', 'E:\\github\\project-a', '', 'Synthetic session title')")
+            source.commit()
+            source.close()
+
+            sqlite_path = root / "analytics.db"
+            conn = connect(sqlite_path)
+            try:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO summary_session (scope, session_id, project_name, working_directory, models, total_tokens, generations) VALUES (?,?,?,?,?,?,?)",
+                        ("current_day_all", "session-a", "project-a", "E:\\github\\project-a", "swe-2-1-max", 100, 1),
+                    )
+                    conn.execute(
+                        "INSERT INTO summary_session (scope, session_id, project_name, working_directory, models, total_tokens, generations) VALUES (?,?,?,?,?,?,?)",
+                        ("current_day_all", "session-b", "project-a", "E:\\github\\project-a", "swe-2-1-max", 50, 1),
+                    )
+            finally:
+                conn.close()
+
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("<html></html>", encoding="utf-8")
+            report_path = root / "report.md"
+            report_path.write_text("# report", encoding="utf-8")
+            handler = make_handler(source_path, root / "logs", sqlite_path, report_path, web_root)
+            server = WebUIHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, name="test-webui-titles", daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/api/dashboard"
+                with urllib.request.urlopen(url, timeout=3) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                rows = {row["session_id"]: row for row in payload["sessions"]}
+                self.assertEqual(rows["session-a"]["session_title"], "Synthetic session title")
+                self.assertEqual(rows["session-a"]["session_id"], "session-a")
+                self.assertIsNone(rows["session-b"]["session_title"])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
+
+
 class ExtractionTests(unittest.TestCase):
     def make_source_db(self, path: Path) -> None:
         conn = sqlite3.connect(path)
         conn.execute(
-            "CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, model TEXT NOT NULL)"
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, model TEXT NOT NULL, title TEXT)"
         )
         conn.execute(
             "CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, node_id INTEGER NOT NULL, created_at INTEGER NOT NULL, chat_message TEXT NOT NULL)"
         )
         conn.execute(
-            "INSERT INTO sessions VALUES ('session-a', 'E:\\github\\project-a', '')"
+            "INSERT INTO sessions VALUES ('session-a', 'E:\\github\\project-a', '', 'Synthetic session title')"
         )
         # The same request is persisted twice in Devin conversation trees.
         conn.execute(
@@ -77,6 +321,7 @@ class ExtractionTests(unittest.TestCase):
             db_path = Path(tmp) / "sessions.db"
             self.make_source_db(db_path)
             events, stats = extract_usage_events(db_path)
+            titles = read_session_titles(db_path)
 
         self.assertEqual(len(events), 2)
         self.assertEqual(stats["assistant_metric_rows"], 3)
@@ -84,6 +329,8 @@ class ExtractionTests(unittest.TestCase):
         first = next(row for row in events if row["request_id"] == "req-a")
         self.assertEqual(first["rows_seen"], 2)
         self.assertEqual(first["project_name"], "project-a")
+        self.assertNotIn("session_title", first)
+        self.assertEqual(titles, {"session-a": "Synthetic session title"})
         self.assertEqual(first["input_tokens"], 20)
         self.assertEqual(first["cache_read_tokens"], 200)
         self.assertEqual(first["cache_creation_tokens"], 0)
@@ -121,6 +368,24 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(event["timestamp_utc"], "2026-11-27T12:19:24.397Z")
         self.assertEqual(event["reset_at_utc"], "2026-11-27T14:01:00.000Z")
         self.assertEqual(event["event_type"], "retry_warning")
+
+
+    def test_usage_quota_extraction_reads_period_and_nearby_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            (log_dir / "devin-quota.log").write_text(
+                "2026-11-19T04:40:41.581583Z  INFO session_db_call:session_db_job: chisel_agent::session_db: "
+                "Saved 0 message nodes for session volcano-lungfish\n"
+                "2026-11-19T04:40:41.582633Z  WARN chisel_core::translator: ACP: agent error (ResourceExhausted): "
+                "Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.\n",
+                encoding="utf-8",
+            )
+            events = extract_usage_quota_events(log_dir)
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["quota_period"], "weekly")
+        self.assertEqual(events[0]["session_id"], "volcano-lungfish")
+        self.assertEqual(events[0]["event_type"], "acp_error")
 
 
 class AnalysisTests(unittest.TestCase):
@@ -187,6 +452,81 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(last["prev_total_tokens"], 0)
         self.assertIsNone(last["prev_change_pct"])
 
+    def test_current_day_model_distribution_is_not_anchored_to_limit_day(self) -> None:
+        current_day = date(2026, 11, 28)
+        limit_day = date(2026, 11, 27)
+        current_start = local_day_start_epoch(current_day)
+        limit_epoch = local_day_start_epoch(limit_day) + 20 * 3600
+        reference_epoch = current_start + 12 * 3600
+
+        def event(epoch: int, model: str, total: int) -> dict:
+            return {
+                "session_id": f"session-{model}",
+                "project_name": "p1",
+                "generation_model": model,
+                "finished_at_epoch": epoch,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": total,
+                "cache_creation_tokens": 0,
+                "context_input_tokens": total,
+                "total_tokens": total,
+                "total_time_ms": 1000,
+            }
+
+        events = [
+            event(limit_epoch - 3600, "swe-2-1-max", 100),
+            event(current_start + 3600, "claude-opus-5-5-high", 200),
+            event(current_start + 7200, "swe-2-1-max", 300),
+        ]
+        episodes = [{"episode_id": "ep1", "first_seen_epoch": limit_epoch}]
+        scopes, context = build_scope_definitions(events, episodes, reference_epoch=reference_epoch)
+        rows = summarize_models(events, scopes)
+
+        current_scope = next(row for row in scopes if row["scope"] == "current_day_all")
+        self.assertEqual(current_scope["start_epoch"], current_start)
+        self.assertEqual(current_scope["end_epoch"], local_day_start_epoch(date(2026, 11, 29)))
+        self.assertEqual(context["current_day"], "2026-11-28")
+        self.assertEqual(
+            {row["generation_model"] for row in rows if row["scope"] == "current_day_all"},
+            {"claude-opus-5-5-high", "swe-2-1-max"},
+        )
+        self.assertEqual(
+            {row["generation_model"] for row in rows if row["scope"] == "trailing_24h_to_limit_all"},
+            {"swe-2-1-max"},
+        )
+
+
+    def test_usage_quota_windows_include_paid_models_only(self) -> None:
+        def event(epoch: int, model: str, total: int) -> dict:
+            return {
+                "session_id": "s1",
+                "project_name": "p1",
+                "generation_model": model,
+                "finished_at_epoch": epoch,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": total,
+                "cache_creation_tokens": 0,
+                "context_input_tokens": total,
+                "total_tokens": total,
+                "total_time_ms": 1000,
+            }
+
+        episodes = [{
+            "episode_id": "quota-ep",
+            "quota_period": "weekly",
+            "first_seen_epoch": 800000,
+            "first_seen_utc": "u",
+            "first_seen_local": "l",
+        }]
+        rows = build_usage_quota_windows(
+            [event(799900, "claude-opus-5-5-high", 100), event(799901, "swe-2-1-max", 500)],
+            episodes,
+        )
+        rolling = next(row for row in rows if row["window_type"] == "rolling_7d")
+        self.assertEqual(rolling["generations"], 1)
+        self.assertEqual(rolling["total_tokens"], 100)
 
     def test_rate_limit_recovery_estimates_post_reset_burn_rate(self) -> None:
         episodes = [
@@ -229,16 +569,16 @@ class AnalysisTests(unittest.TestCase):
             [event(2100, 600), event(2500, 600), event(2600, 800, "other-model")],
             episodes,
         )
-        all_row = next(row for row in rows if row["model_scope"] == "all")
+        free_row = next(row for row in rows if row["model_scope"] == "free_models")
         swe_row = next(row for row in rows if row["model_scope"] == "swe-2-1-max")
-        self.assertAlmostEqual(all_row["hit_to_hit_minutes"], round(2200 / 60, 3))
-        self.assertAlmostEqual(all_row["reset_to_second_hit_minutes"], round(1200 / 60, 3))
-        self.assertEqual(all_row["window_total_tokens"], 2000)
+        self.assertAlmostEqual(free_row["hit_to_hit_minutes"], round(2200 / 60, 3))
+        self.assertAlmostEqual(free_row["reset_to_second_hit_minutes"], round(1200 / 60, 3))
+        self.assertEqual(free_row["window_total_tokens"], 1200)
         self.assertEqual(swe_row["window_total_tokens"], 1200)
-        self.assertAlmostEqual(all_row["estimated_recovery_total_tokens_per_hour"], 6000)
+        self.assertAlmostEqual(free_row["estimated_recovery_total_tokens_per_hour"], 3600)
         self.assertAlmostEqual(swe_row["estimated_recovery_total_tokens_per_hour"], 3600)
-        self.assertAlmostEqual(all_row["smoothed_recovery_total_tokens_per_hour"], 6000)
-        self.assertEqual(all_row["smoothing_pair_count"], 1)
+        self.assertAlmostEqual(free_row["smoothed_recovery_total_tokens_per_hour"], 3600)
+        self.assertEqual(free_row["smoothing_pair_count"], 1)
 
 
     def test_month_end_reference_falls_back_to_last_day_with_note(self) -> None:
@@ -254,6 +594,469 @@ class AnalysisTests(unittest.TestCase):
         parsed = parse_iso_utc("2026-11-27T12:19:24.397937100Z")
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.microsecond, 397937)
+
+
+class MultiDeviceIdentityTests(unittest.TestCase):
+    def test_account_catalog_maps_sessions_and_redacts_email_label(self) -> None:
+        user = "user-0123456789abcdef0123456789abcdef"
+        account = "account-abcdef0123456789abcdef0123456789"
+        org = "org-fedcba0123456789fedcba0123456789"
+        composite = f"{user}/devin-team${account}/{org}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "cli"
+            state_dir = root / "User" / "globalStorage"
+            cli.mkdir(parents=True)
+            state_dir.mkdir(parents=True)
+            db_path = cli / "sessions.db"
+            db_path.write_bytes(b"")
+            state = sqlite3.connect(state_dir / "state.vscdb")
+            state.execute("CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB)")
+            state.execute(
+                "INSERT INTO ItemTable VALUES ('devin.unleash.launchFlags', ?)",
+                (json.dumps({"account": composite}),),
+            )
+            state.execute(
+                f"INSERT INTO ItemTable VALUES ('windsurf.reactSettings.cachedPlanInfoData:{user}', ?)",
+                (json.dumps({"accountIdentityText": "person@example.com - My Team"}),),
+            )
+            state.execute(
+                f"INSERT INTO ItemTable VALUES ('devin.desktopShell.localSessionAnnotations.{org}', ?)",
+                (json.dumps({"devin-acp/devin-cli/session-a": {}}),),
+            )
+            state.execute(
+                f"INSERT INTO ItemTable VALUES ('devin.desktopShell.localSessionAnnotations.{NO_ACCOUNT_KEY}', ?)",
+                (json.dumps({"devin-acp/devin-cli/session-local": {}}),),
+            )
+            state.commit()
+            state.close()
+
+            context = build_identity_context(db_path, device_id_override="device-test", device_label_override="测试机")
+
+        self.assertEqual(context.active_account_key, composite)
+        self.assertEqual(context.account_for_session("session-a"), (composite, "session-annotation"))
+        self.assertEqual(context.account_for_session("session-local"), (NO_ACCOUNT_KEY, "session-annotation"))
+        self.assertEqual(context.account_for_session("new-session"), (composite, "active-fallback"))
+        label = context.accounts[composite]["account_label"]
+        self.assertIn("My Team", label)
+        self.assertNotIn("person@example.com", label)
+
+    def test_fact_annotation_scopes_event_keys_by_device(self) -> None:
+        context = build_identity_context(device_id_override="device-a", device_label_override="A")
+        rows = [{"request_id": "req-1", "session_id": "s"}]
+        first, _ = annotate_fact_rows(rows, context, "usage", "request_id")
+        other_context = build_identity_context(device_id_override="device-b", device_label_override="B")
+        second, _ = annotate_fact_rows(rows, other_context, "usage", "request_id")
+        self.assertEqual(first[0]["event_key"], stable_event_key("usage", "device-a", "req-1"))
+        self.assertNotEqual(first[0]["event_key"], second[0]["event_key"])
+        self.assertEqual(first[0]["device_id"], "device-a")
+
+    def test_dimension_summaries_group_by_device_and_account(self) -> None:
+        def event(device: str, account: str, total: int) -> dict:
+            return {
+                "device_id": device,
+                "account_key": account,
+                "session_id": f"s-{device}-{account}",
+                "project_name": "p",
+                "generation_model": "swe-2-1-max",
+                "finished_at_epoch": 100,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": total,
+                "cache_creation_tokens": 0,
+                "context_input_tokens": total,
+                "total_tokens": total,
+                "total_time_ms": 1000,
+            }
+        events = [event("d1", "a1", 100), event("d2", "a1", 200), event("d2", "a2", 300)]
+        scopes = [{"scope": "all", "start_epoch": None, "end_epoch": None, "model_filter": None}]
+        device_rows = [
+            {"device_id": "d1", "device_label": "Device One", "hostname": "h1"},
+            {"device_id": "d2", "device_label": "Device Two", "hostname": "h2"},
+        ]
+        account_rows = [
+            {"account_key": "a1", "account_label": "Account One"},
+            {"account_key": "a2", "account_label": "Account Two"},
+        ]
+        devices = summarize_devices(events, scopes, device_rows)
+        accounts = summarize_accounts(events, scopes, account_rows)
+        cross = summarize_device_accounts(events, scopes, device_rows, account_rows)
+        self.assertEqual({row["device_id"]: row["total_tokens"] for row in devices}, {"d1": 100, "d2": 500})
+        self.assertEqual({row["account_key"]: row["total_tokens"] for row in accounts}, {"a1": 300, "a2": 300})
+        self.assertEqual(len(cross), 3)
+        self.assertEqual(next(row for row in cross if row["device_id"] == "d2")["device_label"], "Device Two")
+
+
+class ReplicationStorageTests(unittest.TestCase):
+    def usage_row(self, device: str, request: str, total: int = 1) -> dict:
+        row = {}
+        for name, sql_type in USAGE_EVENT_SCHEMA:
+            if name == "event_key":
+                row[name] = stable_event_key("usage", device, request)
+            elif sql_type.startswith("INTEGER"):
+                row[name] = 0
+            elif sql_type.startswith("REAL"):
+                row[name] = None
+            else:
+                row[name] = ""
+        row.update({
+            "device_id": device,
+            "account_key": "account-a",
+            "account_attribution": "test",
+            "request_id": request,
+            "message_id": f"m-{request}",
+            "session_id": f"s-{device}",
+            "project_name": "p",
+            "working_directory": "w",
+            "finished_at_epoch": 100,
+            "total_tokens": total,
+        })
+        return row
+
+    def test_full_import_replaces_only_local_device_and_enqueues_local_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                remote = self.usage_row("remote-device", "req-remote", 10)
+                local = self.usage_row("local-device", "req-local", 20)
+                insert_rows(conn, "usage_events", [remote])
+                replace_import_data(
+                    conn,
+                    [local],
+                    [],
+                    [],
+                    {"imported_at_utc": "u", "source_db_path": "s", "usage_rows_seen": 1, "unique_generations": 1, "duplicate_rows_removed": 0, "rate_limit_rows": 0, "usage_conflicts": 0},
+                    [],
+                    [],
+                    local_device_id="local-device",
+                )
+                facts = db_rows(conn, "SELECT device_id, request_id, total_tokens FROM usage_events ORDER BY device_id")
+                status = get_sync_status(conn)
+            finally:
+                conn.close()
+        self.assertEqual({row["request_id"] for row in facts}, {"req-remote", "req-local"})
+        self.assertEqual(status["pending_rows"], 1)
+        self.assertEqual(status["pending_by_table"], {"usage_events": 1})
+
+    def rate_row(self, device: str, account: str, key: str, epoch: int = 100) -> dict:
+        row = {}
+        for name, sql_type in RATE_LIMIT_EVENT_SCHEMA:
+            if name == "event_key":
+                row[name] = stable_event_key("rate-limit", device, key)
+            elif sql_type.startswith("INTEGER"):
+                row[name] = 0
+            else:
+                row[name] = ""
+        row.update({
+            "device_id": device,
+            "account_key": account,
+            "account_attribution": "test",
+            "timestamp_utc": "u",
+            "timestamp_epoch": epoch,
+            "timestamp_local": "l",
+            "reset_at_epoch": epoch + 1800,
+            "message": "rate limit",
+            "source_file": "log",
+            "line_number": 1,
+        })
+        return row
+
+    def test_pg_upsert_uses_stable_key_conflict_and_center_sequence(self) -> None:
+        class Cursor:
+            def __init__(self):
+                self.calls = []
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def executemany(self, sql, values):
+                self.calls.append((sql, list(values)))
+        class FakePg:
+            def __init__(self):
+                self.cursor_obj = Cursor()
+            def cursor(self):
+                return self.cursor_obj
+
+        fake = FakePg()
+        row = self.usage_row("device-a", "req-a", 10)
+        count = _upsert_pg_rows(fake, "public", "usage_events", [row])
+        sql, values = fake.cursor_obj.calls[0]
+        self.assertEqual(count, 1)
+        self.assertIn('ON CONFLICT ("event_key") DO UPDATE', sql)
+        self.assertIn('nextval(\'"public"."devin_token_sync_seq"\')', sql)
+        self.assertEqual(len(values), 1)
+        self.assertEqual(len(values[0]), len(USAGE_EVENT_SCHEMA))
+
+    def test_pull_changes_inserts_remote_rows_without_reenqueue_and_rebuilds_episodes(self) -> None:
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+            def fetchall(self):
+                return self.rows
+            def fetchone(self):
+                return self.rows[0] if self.rows else None
+
+        class FakePg:
+            def __init__(self, usage, rate):
+                self.usage = usage
+                self.rate = rate
+                self.returned = set()
+            def execute(self, sql, params=()):
+                if "COALESCE(MAX" in sql:
+                    return Result([{"max_seq": 10}])
+                table = None
+                if "devin_token_usage_events" in sql:
+                    table = "usage"
+                elif "devin_token_rate_limit_events" in sql:
+                    table = "rate"
+                if table is None or table in self.returned:
+                    return Result([])
+                self.returned.add(table)
+                return Result(self.usage if table == "usage" else self.rate)
+
+        remote_usage = self.usage_row("remote-device", "req-remote", 10)
+        remote_usage["sync_seq"] = 8
+        remote_rate = self.rate_row("remote-device", "account-a", "hit-remote", 100)
+        remote_rate["sync_seq"] = 9
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                result = pull_changes(
+                    conn,
+                    FakePg([remote_usage], [remote_rate]),
+                    PgSyncConfig(dsn="fake", batch_size=10, pull_overlap_seq=2),
+                    full=True,
+                )
+                usage_count = conn.execute("SELECT COUNT(*) FROM usage_events WHERE device_id='remote-device'").fetchone()[0]
+                episode_count = conn.execute("SELECT COUNT(*) FROM rate_limit_episodes WHERE account_key='account-a'").fetchone()[0]
+                pending = conn.execute("SELECT COUNT(*) FROM sync_outbox").fetchone()[0]
+            finally:
+                conn.close()
+        self.assertEqual(result["last_pull_seq"], 10)
+        self.assertEqual(usage_count, 1)
+        self.assertEqual(episode_count, 1)
+        self.assertEqual(pending, 0)
+
+    def test_pg_schema_validation_and_error_redaction(self) -> None:
+        self.assertEqual(validate_pg_schema("public"), "public")
+        with self.assertRaises(PgSyncError):
+            validate_pg_schema("bad-schema;drop")
+        sanitized = sanitize_sync_error(RuntimeError("password=secret postgresql://user:secret@example/db"))
+        self.assertNotIn("secret", sanitized)
+        self.assertIn("<redacted>", sanitized)
+
+    def test_pg_manage_schema_config_is_cli_only_opt_in(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            default_config = resolve_pg_sync_config(config={})
+            file_config = resolve_pg_sync_config(config={"pg_manage_schema": True})
+            cli_config = resolve_pg_sync_config(cli_manage_schema=True, config={})
+        with mock.patch.dict(os.environ, {"DEVIN_TOKENS_PG_MANAGE_SCHEMA": "1"}, clear=True):
+            env_config = resolve_pg_sync_config(config={})
+        self.assertFalse(default_config.manage_schema)
+        self.assertEqual(default_config.schema, "devin_tokens")
+        self.assertFalse(file_config.manage_schema)
+        self.assertFalse(env_config.manage_schema)
+        self.assertTrue(cli_config.manage_schema)
+
+    def test_inject_dsn_credentials_percent_encodes_and_replaces_userinfo(self) -> None:
+        injected = inject_dsn_credentials(
+            "postgresql://db.example.com:5433/projectdb?sslmode=require",
+            "user name",
+            "p@ss:word/with?chars",
+        )
+        self.assertEqual(
+            injected,
+            "postgresql://user%20name:p%40ss%3Aword%2Fwith%3Fchars@db.example.com:5433/projectdb?sslmode=require",
+        )
+
+        replaced = inject_dsn_credentials("postgresql://old:oldpw@db.example.com/projectdb", "u", "p")
+        self.assertEqual(replaced, "postgresql://u:p@db.example.com/projectdb")
+
+        postgres_scheme = inject_dsn_credentials("postgres://db.example.com/projectdb", "u", "p")
+        self.assertEqual(postgres_scheme, "postgres://u:p@db.example.com/projectdb")
+
+    def test_inject_dsn_credentials_rejects_non_uri_dsn(self) -> None:
+        with self.assertRaises(ValueError):
+            inject_dsn_credentials("host=db.example.com dbname=projectdb", "u", "p")
+        with self.assertRaises(ValueError):
+            inject_dsn_credentials("postgresql:///projectdb", "u", "p")
+
+    def test_pg_password_credential_resolution_precedence(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            default_config = resolve_pg_sync_config(config={})
+            file_config = resolve_pg_sync_config(config={"pg_password_credential": "file-target"})
+            cli_config = resolve_pg_sync_config(cli_password_credential="cli-target", config={"pg_password_credential": "file-target"})
+        with mock.patch.dict(os.environ, {"DEVIN_TOKENS_PG_PASSWORD_CREDENTIAL": "env-target"}, clear=True):
+            env_config = resolve_pg_sync_config(config={"pg_password_credential": "file-target"})
+        self.assertIsNone(default_config.password_credential)
+        self.assertEqual(file_config.password_credential, "file-target")
+        self.assertEqual(env_config.password_credential, "env-target")
+        self.assertEqual(cli_config.password_credential, "cli-target")
+
+    def test_connect_postgres_missing_credential_fails_without_secret_or_network(self) -> None:
+        config = PgSyncConfig(
+            dsn="postgresql://db.invalid:5432/projectdb",
+            password_credential="devin-token-analytics/test/definitely-missing-4d0b1d2c-cred",
+        )
+        with self.assertRaises(PgSyncError) as raised:
+            _connect_postgres(config)
+        message = str(raised.exception)
+        self.assertIn("credential", message.lower())
+        self.assertNotIn("db.invalid:5432/projectdb@", message)
+
+    def test_pg_schema_readiness_checks_expected_objects(self) -> None:
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchone(self):
+                return self.rows[0] if self.rows else None
+
+            def fetchall(self):
+                return self.rows
+
+        class FakeInformationSchema:
+            def __init__(self, column_rows, include_schema=True, include_sequence=True):
+                self.column_rows = column_rows
+                self.include_schema = include_schema
+                self.include_sequence = include_sequence
+
+            def execute(self, sql, params=()):
+                if "information_schema.schemata" in sql:
+                    return Result([{"schema_name": params[0]}] if self.include_schema else [])
+                if "information_schema.sequences" in sql:
+                    return Result([{"sequence_name": params[1]}] if self.include_sequence else [])
+                if "information_schema.columns" in sql:
+                    return Result(self.column_rows)
+                raise AssertionError(f"unexpected SQL: {sql}")
+
+        complete_columns = [
+            {"table_name": PG_TABLE_NAMES[table], "column_name": column}
+            for table in PUSH_ORDER
+            for column in [*_sqlite_columns(table), "sync_seq"]
+        ]
+        self.assertEqual(pg_schema_missing_objects(FakeInformationSchema(complete_columns), "devin_tokens"), [])
+
+        missing = pg_schema_missing_objects(
+            FakeInformationSchema([], include_sequence=False),
+            "devin_tokens",
+        )
+        self.assertIn("sequence devin_tokens.devin_token_sync_seq", missing)
+        self.assertIn("table devin_tokens.devin_token_usage_events", missing)
+        self.assertIn("table devin_tokens.devin_token_accounts", missing)
+
+        self.assertEqual(
+            pg_schema_missing_objects(FakeInformationSchema([], include_schema=False), "devin_tokens"),
+            ["schema devin_tokens"],
+        )
+
+    def test_pg_runtime_privilege_check_requires_dml_but_not_delete(self) -> None:
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchall(self):
+                return self.rows
+
+        class FakePrivilegePg:
+            def __init__(self, denied):
+                self.denied = denied
+                self.sql = ""
+                self.params = ()
+
+            def execute(self, sql, params=()):
+                self.sql = sql
+                self.params = params
+                rows = []
+                for index in range(0, len(params), 2):
+                    check_name = params[index]
+                    rows.append({"check_name": check_name, "allowed": check_name not in self.denied})
+                return Result(rows)
+
+        fake = FakePrivilegePg({"sequence_usage", "usage_events_insert", "accounts_update"})
+        missing = pg_schema_missing_runtime_privileges(fake, "devin_tokens")
+        self.assertIn("USAGE on sequence devin_tokens.devin_token_sync_seq", missing)
+        self.assertIn("INSERT on table devin_tokens.devin_token_usage_events", missing)
+        self.assertIn("UPDATE on table devin_tokens.devin_token_accounts", missing)
+        self.assertIn("has_schema_privilege", fake.sql)
+        self.assertIn("has_sequence_privilege", fake.sql)
+        self.assertIn("has_table_privilege", fake.sql)
+        self.assertNotIn("DELETE", fake.sql)
+        self.assertIn('"devin_tokens"."devin_token_usage_events"', fake.params)
+
+        self.assertEqual(pg_schema_missing_runtime_privileges(FakePrivilegePg(set()), "devin_tokens"), [])
+
+    def test_sync_once_schema_management_is_opt_in(self) -> None:
+        class FakePg:
+            def close(self):
+                pass
+
+        for manage_schema in (False, True):
+            with self.subTest(manage_schema=manage_schema), tempfile.TemporaryDirectory() as tmp:
+                conn = connect(Path(tmp) / "analytics.db")
+                fake_pg = FakePg()
+                try:
+                    with (
+                        mock.patch("devin_token_analytics.pgsql_sync._connect_postgres", return_value=fake_pg),
+                        mock.patch("devin_token_analytics.pgsql_sync.ensure_pg_schema") as ensure_schema,
+                        mock.patch("devin_token_analytics.pgsql_sync.assert_pg_schema_ready") as assert_ready,
+                        mock.patch("devin_token_analytics.pgsql_sync.reconcile_full", return_value={}),
+                        mock.patch("devin_token_analytics.pgsql_sync.push_pending", return_value={}),
+                        mock.patch("devin_token_analytics.pgsql_sync.pull_changes", return_value={"pulled": {}}),
+                    ):
+                        result = sync_once(
+                            conn,
+                            PgSyncConfig(dsn="fake", schema="devin_tokens", manage_schema=manage_schema),
+                        )
+                finally:
+                    conn.close()
+                self.assertTrue(result["ok"])
+                if manage_schema:
+                    ensure_schema.assert_called_once_with(fake_pg, "devin_tokens")
+                    assert_ready.assert_not_called()
+                else:
+                    ensure_schema.assert_not_called()
+                    assert_ready.assert_called_once_with(fake_pg, "devin_tokens")
+
+    def test_pgsql_manual_setup_scripts_are_positive_only(self) -> None:
+        script_dir = ROOT / "scripts" / "pgsql"
+        cluster_sql = (script_dir / "01_cluster_init.sql").read_text(encoding="utf-8")
+        privileges_sql = (script_dir / "02_project_privileges.sql").read_text(encoding="utf-8")
+        executable_lines = []
+        for line in [*cluster_sql.splitlines(), *privileges_sql.splitlines()]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("--"):
+                continue
+            executable_lines.append(stripped.upper())
+        executable_sql = "\n".join(executable_lines)
+
+        self.assertNotIn("REVOKE", executable_sql)
+        self.assertNotIn("DROP ", executable_sql)
+        self.assertNotIn("TRUNCATE", executable_sql)
+        self.assertIn("CREATE ROLE", cluster_sql)
+        self.assertIn("CREATE DATABASE", cluster_sql)
+        self.assertIn("GRANT CONNECT ON DATABASE", cluster_sql)
+        self.assertIn("GRANT SELECT, INSERT, UPDATE ON ALL TABLES", privileges_sql)
+        self.assertIn("GRANT USAGE ON ALL SEQUENCES", privileges_sql)
+        self.assertIn("ALTER DEFAULT PRIVILEGES", privileges_sql)
+
+        python_sources = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (ROOT / "src").rglob("*.py")
+        )
+        self.assertNotIn("scripts/pgsql", python_sources)
+        self.assertNotIn("01_cluster_init.sql", python_sources)
+        self.assertNotIn("02_project_privileges.sql", python_sources)
+
+    def test_dimension_ui_static_elements_exist(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('data-page="dimension"', index_html)
+        self.assertIn('id="dimension-scope"', index_html)
+        self.assertIn('id="pg-status"', index_html)
+        self.assertIn("renderDimensions", app_js)
+        self.assertIn("device_accounts", app_js)
+        self.assertIn("sync_status", app_js)
 
 
 if __name__ == "__main__":

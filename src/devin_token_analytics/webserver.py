@@ -8,20 +8,51 @@ single source of truth and no CSV/derived data copy is required.
 from __future__ import annotations
 
 from datetime import datetime
+from ipaddress import ip_address
 import json
 import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import sqlite3
-from typing import Any
+import sys
+import threading
+import time
+from typing import Any, Mapping
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .analyze import analyze_database
-from .db import connect, insert_or_ignore_rows, insert_rows, replace_analysis_data, rows as db_rows
-from .extract import build_rate_limit_episodes, extract_rate_limit_events, extract_usage_events
+from .db import (
+    connect,
+    enqueue_sync_rows,
+    insert_missing_rows,
+    insert_rows,
+    replace_analysis_data,
+    rows as db_rows,
+    set_sync_meta,
+    upsert_dimension_rows,
+)
+from .identity import annotate_fact_rows, build_identity_context, dimension_rows
+from .pgsql_sync import get_sync_status, start_pg_sync_worker
+from .extract import (
+    build_rate_limit_episodes,
+    build_usage_quota_episodes,
+    extract_limit_events,
+    extract_usage_events,
+    read_session_titles,
+)
 from .report import write_markdown_report
 from .timeutil import UTC, iso_utc
 from .periods import compare_period
+
+WEBUI_SERVICE_NAME = "devin-token-analytics-webui"
+WEBUI_METADATA_FILENAME = "webui-service.json"
+SHUTDOWN_HEADER = "X-Devin-Token-Analytics-Shutdown"
+SHUTDOWN_HEADER_VALUE = "confirmed"
+
+
+class WebUIHTTPServer(ThreadingHTTPServer):
+    daemon_threads = False
 
 
 def _json_response(handler: BaseHTTPRequestHandler, payload: Any, status: int = 200) -> None:
@@ -43,31 +74,70 @@ def _text_response(handler: BaseHTTPRequestHandler, body: bytes, content_type: s
     handler.wfile.write(body)
 
 
-def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
+def _is_loopback_client(handler: BaseHTTPRequestHandler) -> bool:
+    try:
+        address = ip_address(handler.client_address[0])
+    except ValueError:
+        return False
+    ipv4_mapped = getattr(address, "ipv4_mapped", None)
+    if ipv4_mapped is not None:
+        address = ipv4_mapped
+    return address.is_loopback
+
+
+def _safe_print(message: str) -> None:
+    if sys.stdout is None:
+        return
+    try:
+        print(message, flush=True)
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+
+def _remove_owned_service_metadata(sqlite_path: Path) -> None:
+    metadata_path = sqlite_path.parent / WEBUI_METADATA_FILENAME
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("pid") != os.getpid():
+            return
+        metadata_path.unlink(missing_ok=True)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def _query_dashboard(conn: sqlite3.Connection, session_titles: dict[str, str] | None = None) -> dict[str, Any]:
     scopes = db_rows(conn, "SELECT * FROM summary_scopes")
     scope_map = {row["scope"]: row for row in scopes}
-    trailing = scope_map.get("trailing_24h_to_limit_all", {})
-    trailing_start = trailing.get("start_epoch")
-    trailing_end = trailing.get("end_epoch")
+    overview_scope = "current_day_all"
+    overview = scope_map.get(overview_scope, {})
+    overview_start = overview.get("start_epoch")
+    overview_end = overview.get("end_epoch")
 
     projects = db_rows(
         conn,
         "SELECT * FROM summary_project WHERE scope=? ORDER BY total_tokens DESC",
-        ("trailing_24h_to_limit_all",),
+        (overview_scope,),
     )
     models = db_rows(
         conn,
         "SELECT * FROM summary_model WHERE scope=? ORDER BY total_tokens DESC",
-        ("trailing_24h_to_limit_all",),
+        (overview_scope,),
     )
     sessions = db_rows(
         conn,
         "SELECT * FROM summary_session WHERE scope=? ORDER BY total_tokens DESC LIMIT 30",
-        ("trailing_24h_to_limit_all",),
+        (overview_scope,),
     )
-    daily = db_rows(conn, "SELECT * FROM usage_daily ORDER BY period_key")
-    weekly = db_rows(conn, "SELECT * FROM usage_weekly ORDER BY period_key")
-    monthly = db_rows(conn, "SELECT * FROM usage_monthly ORDER BY period_key")
+    devices = db_rows(conn, "SELECT * FROM summary_device ORDER BY scope, total_tokens DESC")
+    accounts = db_rows(conn, "SELECT * FROM summary_account ORDER BY scope, total_tokens DESC")
+    device_accounts = db_rows(conn, "SELECT * FROM summary_device_account ORDER BY scope, total_tokens DESC")
+    sync_status = get_sync_status(conn)
+    title_map = session_titles or {}
+    for row in sessions:
+        row["session_title"] = title_map.get(str(row.get("session_id") or "")) or None
+    daily = db_rows(conn, "SELECT * FROM usage_daily ORDER BY period_key DESC")
+    weekly = db_rows(conn, "SELECT * FROM usage_weekly ORDER BY period_key DESC")
+    monthly = db_rows(conn, "SELECT * FROM usage_monthly ORDER BY period_key DESC")
     comparisons = db_rows(conn, "SELECT * FROM period_comparisons ORDER BY period_type, period_key")
     episodes = db_rows(conn, "SELECT * FROM rate_limit_episodes ORDER BY first_seen_epoch")
     target_episode = None
@@ -85,8 +155,10 @@ def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
         )
     recovery = db_rows(conn, "SELECT * FROM rate_limit_recovery ORDER BY first_hit_epoch, model_scope")
     limit_windows = db_rows(conn, "SELECT * FROM rate_limit_windows ORDER BY hit_epoch")
+    usage_quota_episodes = db_rows(conn, "SELECT * FROM usage_quota_episodes ORDER BY first_seen_epoch")
+    usage_quota_windows = db_rows(conn, "SELECT * FROM usage_quota_windows ORDER BY hit_epoch, window_type")
 
-    if trailing_start is None:
+    if overview_start is None:
         hourly_peaks = []
         minute_peaks = []
     else:
@@ -97,7 +169,7 @@ def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
             WHERE bucket_epoch>=? AND bucket_epoch<? AND generations>0
             ORDER BY total_tokens DESC LIMIT 24
             """,
-            (trailing_start, trailing_end),
+            (overview_start, overview_end),
         )
         minute_peaks = db_rows(
             conn,
@@ -106,7 +178,7 @@ def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
             WHERE bucket_epoch>=? AND bucket_epoch<? AND generations>0
             ORDER BY total_tokens DESC LIMIT 40
             """,
-            (trailing_start, trailing_end),
+            (overview_start, overview_end),
         )
 
     hourly_series = db_rows(
@@ -141,11 +213,18 @@ def _query_dashboard(conn: sqlite3.Connection) -> dict[str, Any]:
         "rate_limit_episodes": episodes,
         "rate_limit_recovery": recovery,
         "rate_limit_windows": limit_windows,
+        "usage_quota_episodes": usage_quota_episodes,
+        "usage_quota_windows": usage_quota_windows,
         "rate_limit_evidence": evidence[0] if evidence else None,
         "scopes": scopes,
+        "overview_scope": overview_scope,
         "projects": projects,
         "models": models,
         "sessions": sessions,
+        "devices": devices,
+        "accounts": accounts,
+        "device_accounts": device_accounts,
+        "sync_status": sync_status,
         "daily": daily,
         "weekly": weekly,
         "monthly": monthly,
@@ -171,9 +250,13 @@ def perform_incremental_sync(
     """
     started = datetime.now(UTC)
     cutoff_epoch = int(started.timestamp() // 60) * 60
+    identity = build_identity_context(devin_db_path)
     conn = connect(sqlite_path)
     try:
-        max_row = conn.execute("SELECT COALESCE(MAX(first_row_id),0) FROM usage_events").fetchone()[0]
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(first_row_id),0) FROM usage_events WHERE device_id=?",
+            (identity.device.device_id,),
+        ).fetchone()[0]
     finally:
         conn.close()
     since_row_id = max(0, int(max_row or 0) - 5000)
@@ -183,22 +266,51 @@ def perform_incremental_sync(
         since_row_id=since_row_id,
         cutoff_epoch=cutoff_epoch,
     )
+    all_rate_rows, all_usage_quota_rows = extract_limit_events(log_dir)
     rate_rows = [
-        row for row in extract_rate_limit_events(log_dir)
+        row for row in all_rate_rows
         if int(row.get("timestamp_epoch") or 0) < cutoff_epoch
     ]
+    usage_quota_rows = [
+        row for row in all_usage_quota_rows
+        if int(row.get("timestamp_epoch") or 0) < cutoff_epoch
+    ]
+    usage_rows, _usage_account_stats = annotate_fact_rows(usage_rows, identity, "usage", "request_id")
+    rate_rows, _rate_account_stats = annotate_fact_rows(rate_rows, identity, "rate-limit", "event_key")
+    usage_quota_rows, _quota_account_stats = annotate_fact_rows(usage_quota_rows, identity, "usage-quota", "event_key")
+    used_accounts = {
+        row["account_key"]
+        for row in [*usage_rows, *rate_rows, *usage_quota_rows]
+        if row.get("account_key")
+    }
+    device_row, account_rows = dimension_rows(identity, used_accounts, now=started)
 
     conn = connect(sqlite_path)
     try:
         with conn:
-            inserted_usage = insert_or_ignore_rows(conn, "usage_events", usage_rows)
-            inserted_rate = insert_or_ignore_rows(conn, "rate_limit_events", rate_rows)
+            inserted_usage_rows = insert_missing_rows(conn, "usage_events", usage_rows, "event_key")
+            inserted_rate_rows = insert_missing_rows(conn, "rate_limit_events", rate_rows, "event_key")
+            inserted_quota_rows = insert_missing_rows(conn, "usage_quota_events", usage_quota_rows, "event_key")
+            inserted_usage = len(inserted_usage_rows)
+            inserted_rate = len(inserted_rate_rows)
+            inserted_quota = len(inserted_quota_rows)
+            enqueue_sync_rows(conn, "usage_events", inserted_usage_rows)
+            enqueue_sync_rows(conn, "rate_limit_events", inserted_rate_rows)
+            enqueue_sync_rows(conn, "usage_quota_events", inserted_quota_rows)
+            upsert_dimension_rows(conn, device_row, account_rows, enqueue=True)
+            set_sync_meta(conn, "local_device_id", identity.device.device_id)
+            set_sync_meta(conn, "local_device_label", identity.device.device_label)
             all_rate_rows = db_rows(conn, "SELECT * FROM rate_limit_events ORDER BY timestamp_epoch")
             episodes = build_rate_limit_episodes(all_rate_rows)
             conn.execute("DELETE FROM rate_limit_episodes")
             insert_rows(conn, "rate_limit_episodes", episodes)
+            all_quota_rows = db_rows(conn, "SELECT * FROM usage_quota_events ORDER BY timestamp_epoch")
+            usage_quota_episodes = build_usage_quota_episodes(all_quota_rows)
+            conn.execute("DELETE FROM usage_quota_episodes")
+            insert_rows(conn, "usage_quota_episodes", usage_quota_episodes)
             import_run = {
                 "imported_at_utc": iso_utc(started),
+                "device_id": identity.device.device_id,
                 "source_db_path": str(devin_db_path),
                 "source_db_size": stats.get("source_db_size"),
                 "source_db_mtime_epoch": stats.get("source_db_mtime_epoch"),
@@ -207,12 +319,14 @@ def perform_incremental_sync(
                 "unique_generations": stats.get("unique_generations", 0),
                 "duplicate_rows_removed": stats.get("duplicate_rows_removed", 0),
                 "rate_limit_rows": len(rate_rows),
+                "usage_quota_rows": len(usage_quota_rows),
                 "usage_conflicts": stats.get("usage_conflicts", 0),
                 "min_finished_at_utc": usage_rows[0]["finished_at_utc"] if usage_rows else None,
                 "max_finished_at_utc": usage_rows[-1]["finished_at_utc"] if usage_rows else None,
                 "notes": (
                     f"incremental_sync=1; since_row_id={since_row_id}; cutoff_epoch={cutoff_epoch}; "
                     f"inserted_usage={inserted_usage}; inserted_rate_events={inserted_rate}; "
+                    f"inserted_usage_quota_events={inserted_quota}; "
                     "cutoff=previous complete minute"
                 ),
             }
@@ -230,14 +344,23 @@ def perform_incremental_sync(
             "batch_unique_generations": stats.get("unique_generations", 0),
             "inserted_usage_rows": inserted_usage,
             "inserted_rate_limit_rows": inserted_rate,
+            "inserted_usage_quota_rows": inserted_quota,
             "episodes": len(episodes),
+            "usage_quota_episodes": len(usage_quota_episodes),
             "total_usage_events": total_usage,
         }
     finally:
         conn.close()
 
 
-def make_handler(devin_db_path: Path, log_dir: Path, sqlite_path: Path, report_path: Path, web_root: Path):
+def make_handler(
+    devin_db_path: Path,
+    log_dir: Path,
+    sqlite_path: Path,
+    report_path: Path,
+    web_root: Path,
+    pg_sync_trigger=None,
+):
     class DashboardHandler(BaseHTTPRequestHandler):
         server_version = "DevinTokenAnalytics/0.1"
 
@@ -248,10 +371,24 @@ def make_handler(devin_db_path: Path, log_dir: Path, sqlite_path: Path, report_p
         def do_GET(self) -> None:  # noqa: N802 - stdlib API
             path = unquote(urlparse(self.path).path)
             try:
+                if path == "/api/server-info":
+                    server_host, server_port = self.server.server_address[:2]
+                    _json_response(
+                        self,
+                        {
+                            "ok": True,
+                            "service": WEBUI_SERVICE_NAME,
+                            "pid": os.getpid(),
+                            "host": server_host,
+                            "port": server_port,
+                        },
+                    )
+                    return
                 if path == "/api/dashboard":
+                    session_titles = read_session_titles(devin_db_path) if _is_loopback_client(self) else {}
                     conn = connect(sqlite_path)
                     try:
-                        _json_response(self, _query_dashboard(conn))
+                        _json_response(self, _query_dashboard(conn, session_titles))
                     finally:
                         conn.close()
                     return
@@ -298,14 +435,34 @@ def make_handler(devin_db_path: Path, log_dir: Path, sqlite_path: Path, report_p
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib API
             path = unquote(urlparse(self.path).path)
+            if path == "/api/shutdown":
+                if not _is_loopback_client(self):
+                    _json_response(self, {"ok": False, "error": "shutdown is limited to loopback clients"}, 403)
+                    return
+                if self.headers.get(SHUTDOWN_HEADER) != SHUTDOWN_HEADER_VALUE:
+                    _json_response(self, {"ok": False, "error": "missing shutdown confirmation header"}, 403)
+                    return
+                _json_response(self, {"ok": True, "message": "WebUI server is shutting down"})
+                self._schedule_shutdown()
+                return
             if path != "/api/sync":
                 _json_response(self, {"error": "not found"}, 404)
                 return
             try:
                 result = perform_incremental_sync(devin_db_path, log_dir, sqlite_path, report_path)
+                if pg_sync_trigger is not None:
+                    pg_sync_trigger()
+                    result["pgsql_sync"] = "scheduled"
                 _json_response(self, result)
             except (OSError, sqlite3.Error, ValueError) as exc:
                 _json_response(self, {"ok": False, "error": str(exc)}, 500)
+
+        def _schedule_shutdown(self) -> None:
+            def stop_server() -> None:
+                time.sleep(0.15)
+                self.server.shutdown()
+
+            threading.Thread(target=stop_server, name="webui-shutdown", daemon=True).start()
 
         def _serve_static(self, relative: str) -> None:
             safe_parts = [part for part in relative.split("/") if part not in {"", ".", ".."}]
@@ -327,17 +484,67 @@ def make_handler(devin_db_path: Path, log_dir: Path, sqlite_path: Path, report_p
     return DashboardHandler
 
 
-def serve(devin_db_path: Path, log_dir: Path, sqlite_path: Path, report_path: Path, web_root: Path, host: str, port: int) -> None:
+def _refresh_analysis_after_pg_pull(sqlite_path: Path, report_path: Path, result: Mapping[str, Any]) -> None:
+    pulled = ((result.get("pull") or {}).get("pulled") or {})
+    if not any(int(count or 0) > 0 for count in pulled.values()):
+        return
+    conn = connect(sqlite_path)
+    try:
+        tables, context = analyze_database(conn)
+        replace_analysis_data(conn, tables)
+        latest_import = conn.execute("SELECT * FROM import_runs ORDER BY id DESC LIMIT 1").fetchone()
+        stats = dict(latest_import) if latest_import else {}
+        stats.setdefault("assistant_metric_rows", stats.get("usage_rows_seen", 0))
+        stats.setdefault("usage_conflicts", 0)
+        stats.setdefault("formula_mismatches", 0)
+        stats.setdefault("source_db_size", 0)
+        write_markdown_report(conn, report_path, context, stats)
+    finally:
+        conn.close()
+
+
+def serve(
+    devin_db_path: Path,
+    log_dir: Path,
+    sqlite_path: Path,
+    report_path: Path,
+    web_root: Path,
+    host: str,
+    port: int,
+    pg_config=None,
+) -> None:
     if not sqlite_path.exists():
         raise FileNotFoundError(f"SQLite database not found: {sqlite_path}")
     if not web_root.exists():
         raise FileNotFoundError(f"Web root not found: {web_root}")
-    handler = make_handler(devin_db_path, log_dir, sqlite_path, report_path, web_root)
-    server = ThreadingHTTPServer((host, port), handler)
+    sync_worker = (
+        start_pg_sync_worker(
+            sqlite_path,
+            pg_config,
+            logger=_safe_print,
+            after_sync=lambda result: _refresh_analysis_after_pg_pull(sqlite_path, report_path, result),
+        )
+        if pg_config is not None
+        else None
+    )
+    handler = make_handler(
+        devin_db_path,
+        log_dir,
+        sqlite_path,
+        report_path,
+        web_root,
+        pg_sync_trigger=sync_worker.wake if sync_worker is not None else None,
+    )
+    server = WebUIHTTPServer((host, port), handler)
     url_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
-    print(f"WebUI listening on http://{url_host}:{server.server_port}/", flush=True)
-    print("Press Ctrl+C to stop.", flush=True)
+    _safe_print(f"WebUI listening on http://{url_host}:{server.server_port}/")
+    if sync_worker:
+        _safe_print(f"PostgreSQL sync worker enabled (interval {pg_config.interval_seconds}s).")
+    _safe_print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
     finally:
+        if sync_worker:
+            sync_worker.stop()
         server.server_close()
+        _remove_owned_service_metadata(sqlite_path)

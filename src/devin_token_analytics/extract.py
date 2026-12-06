@@ -1,7 +1,8 @@
 """Extract privacy-preserving token usage facts from local Devin data.
 
-The extractor deliberately ignores message content, prompts, tool input/output and
-session titles. It only persists per-generation metrics and rate-limit events.
+The extractor deliberately ignores message content, prompts and tool input/output,
+and it never persists session titles in analytics storage. The separate title
+reader below exists only for transient localhost WebUI display annotation.
 """
 
 from __future__ import annotations
@@ -57,6 +58,38 @@ def connect_source_readonly(path: Path) -> sqlite3.Connection:
             if sidecar.exists():
                 shutil.copy2(sidecar, Path(str(snapshot) + suffix))
         return sqlite3.connect(str(snapshot))
+
+
+def read_session_titles(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, str]:
+    """Read user-visible session titles for transient localhost UI display.
+
+    Titles are intentionally not part of the analytics import schema: they are
+    returned as an in-memory mapping only, so they cannot leak into SQLite,
+    Markdown reports, notebooks, or git artifacts. Missing/older source schemas
+    and read failures degrade to an empty mapping and the UI falls back to ids.
+    """
+    path = Path(db_path)
+    if not path.exists():
+        return {}
+    conn = None
+    try:
+        conn = sqlite3.connect(_sqlite_uri(path), uri=True)
+        conn.row_factory = sqlite3.Row
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "id" not in columns or "title" not in columns:
+            return {}
+        titles: dict[str, str] = {}
+        for row in conn.execute("SELECT id, title FROM sessions WHERE title IS NOT NULL"):
+            session_id = str(row["id"] or "")
+            title = str(row["title"] or "").strip()
+            if session_id and title:
+                titles[session_id] = title
+        return titles
+    except (OSError, sqlite3.Error):
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _int_or_zero(value: Any) -> int:
@@ -264,7 +297,9 @@ def extract_usage_events(
 
 
 _RATE_LIMIT_TEXT = "Reached free model rate limit"
+_USAGE_QUOTA_TEXT = "usage quota has been exhausted"
 _RATE_MESSAGE_RE = re.compile(r"Reached free model rate limit\..*?\(at \d{2}:\d{2} UTC\)\.")
+_USAGE_QUOTA_RE = re.compile(r"Your (daily|weekly) usage quota has been exhausted\.")
 _SESSION_RE = re.compile(r"(?:for session|session_id=)\s*([A-Za-z0-9][A-Za-z0-9_-]*)")
 _RESET_RE = re.compile(r"\(at (\d{2}):(\d{2}) UTC\)")
 _TS_RE = re.compile(r"^(\S+)")
@@ -291,6 +326,16 @@ def _normalized_rate_message(line: str) -> str:
     return line.strip()[:240]
 
 
+def _normalized_quota_message(line: str) -> str:
+    match = _USAGE_QUOTA_RE.search(line)
+    if match:
+        return match.group(0)
+    start = line.find(_USAGE_QUOTA_TEXT)
+    if start >= 0:
+        return line[start : start + 240].strip()
+    return line.strip()[:240]
+
+
 def _parse_reset(timestamp: datetime, line: str) -> datetime | None:
     match = _RESET_RE.search(line)
     if not match:
@@ -302,59 +347,95 @@ def _parse_reset(timestamp: datetime, line: str) -> datetime | None:
     return reset
 
 
-def extract_rate_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> list[dict[str, Any]]:
-    """Scan Devin CLI logs for free-model rate-limit errors.
-
-    Only files under cli/logs are scanned. The Electron mirror logs are ignored,
-    preventing duplicate evidence for the same process event.
-    """
-    log_dir = Path(log_dir)
+def _log_files(log_dir: Path) -> list[Path]:
     if not log_dir.exists():
         return []
-    files = sorted(
+    return sorted(
         path
         for path in log_dir.iterdir()
         if path.is_file() and (path.name.endswith(".log") or path.name.endswith(".log.gz"))
     )
-    events: list[dict[str, Any]] = []
 
-    for path in files:
+
+def extract_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Scan Devin CLI logs for free-rate-limit and paid-quota errors.
+
+    The two error families are returned separately. Session attribution is an
+    approximation based on a nearby session persistence line because neither
+    error message itself carries a model or reliable structured session field.
+    """
+    log_dir = Path(log_dir)
+    free_events: list[dict[str, Any]] = []
+    quota_events: list[dict[str, Any]] = []
+
+    for path in _log_files(log_dir):
         pending: deque[dict[str, Any]] = deque()
+        recent_session_id = None
+        recent_session_line = -10_000
         try:
-            iterator = _iter_log_lines(path)
-            for line_number, line in iterator:
+            for line_number, line in _iter_log_lines(path):
                 session_match = _SESSION_RE.search(line)
                 if session_match:
+                    recent_session_id = session_match.group(1)
+                    recent_session_line = line_number
                     for event in pending:
                         if event.get("session_id") is None:
-                            event["session_id"] = session_match.group(1)
+                            event["session_id"] = recent_session_id
                             break
                 for event in list(pending):
                     event["_lines_left"] -= 1
                     if event["_lines_left"] <= 0:
                         pending.remove(event)
 
-                if _RATE_LIMIT_TEXT not in line:
+                is_free = _RATE_LIMIT_TEXT in line
+                is_quota = _USAGE_QUOTA_TEXT in line
+                if not (is_free or is_quota):
                     continue
                 ts_match = _TS_RE.search(line)
                 timestamp = parse_iso_utc(ts_match.group(1) if ts_match else None)
                 if timestamp is None:
                     continue
-                message = _normalized_rate_message(line)
                 level = "ERROR" if " ERROR " in line else "WARN" if " WARN " in line else None
-                if "Exhausted inference retries" in line:
-                    event_type = "retry_exhausted"
-                elif "Transient inference error" in line:
-                    event_type = "retry_warning"
-                elif "ACP: agent error" in line:
-                    event_type = "acp_error"
-                elif "Sending error response" in line:
-                    event_type = "rpc_error"
+                direct_session = _SESSION_RE.search(line)
+                session_id = direct_session.group(1) if direct_session else None
+                if session_id is None and recent_session_id is not None and 0 <= line_number - recent_session_line <= 6:
+                    session_id = recent_session_id
+
+                if is_free:
+                    if "Exhausted inference retries" in line:
+                        event_type = "retry_exhausted"
+                    elif "Transient inference error" in line:
+                        event_type = "retry_warning"
+                    elif "ACP: agent error" in line:
+                        event_type = "acp_error"
+                    elif "Sending error response" in line:
+                        event_type = "rpc_error"
+                    else:
+                        event_type = "log_match"
+                    message = _normalized_rate_message(line)
+                    reset_at = _parse_reset(timestamp, line)
+                    kind = "free_rate_limit"
+                    extra = {
+                        "reset_at_utc": iso_utc(reset_at),
+                        "reset_at_epoch": utc_epoch(reset_at) if reset_at else None,
+                        "reset_at_local": iso_local(reset_at) if reset_at else None,
+                    }
                 else:
-                    event_type = "log_match"
-                reset_at = _parse_reset(timestamp, line)
+                    if "Title generation failed" in line:
+                        event_type = "title_generation_error"
+                    elif "ACP: agent error" in line:
+                        event_type = "acp_error"
+                    elif "Sending error response" in line:
+                        event_type = "rpc_error"
+                    else:
+                        event_type = "log_match"
+                    message = _normalized_quota_message(line)
+                    quota_match = _USAGE_QUOTA_RE.search(line)
+                    kind = "paid_usage_quota"
+                    extra = {"quota_period": quota_match.group(1) if quota_match else "unknown"}
+
                 digest = hashlib.sha256(
-                    f"{path.name}|{line_number}|{iso_utc(timestamp)}|{event_type}|{message}".encode("utf-8")
+                    f"{kind}|{path.name}|{line_number}|{iso_utc(timestamp)}|{event_type}|{message}".encode("utf-8")
                 ).hexdigest()[:32]
                 event = {
                     "event_key": digest,
@@ -363,39 +444,47 @@ def extract_rate_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> list[dic
                     "timestamp_local": iso_local(timestamp),
                     "level": level,
                     "event_type": event_type,
-                    "session_id": None,
-                    "reset_at_utc": iso_utc(reset_at),
-                    "reset_at_epoch": utc_epoch(reset_at) if reset_at else None,
-                    "reset_at_local": iso_local(reset_at) if reset_at else None,
+                    "session_id": session_id,
                     "message": message,
                     "source_file": str(path),
                     "line_number": line_number,
                     "_lines_left": 6,
+                    **extra,
                 }
-                direct_session = _SESSION_RE.search(line)
-                if direct_session:
-                    event["session_id"] = direct_session.group(1)
-                events.append(event)
+                (free_events if is_free else quota_events).append(event)
                 pending.append(event)
         except (OSError, gzip.BadGzipFile):
             continue
 
-    # Remove scanner bookkeeping and exact duplicate key collisions.
-    unique: dict[str, dict[str, Any]] = {}
-    for event in events:
-        event.pop("_lines_left", None)
-        unique.setdefault(event["event_key"], event)
-    return sorted(unique.values(), key=lambda row: (row["timestamp_epoch"], row["source_file"], row["line_number"]))
+    def finish(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        unique: dict[str, dict[str, Any]] = {}
+        for event in rows:
+            event.pop("_lines_left", None)
+            unique.setdefault(event["event_key"], event)
+        return sorted(unique.values(), key=lambda row: (row["timestamp_epoch"], row["source_file"], row["line_number"]))
+
+    return finish(free_events), finish(quota_events)
+
+
+def extract_rate_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> list[dict[str, Any]]:
+    """Scan Devin CLI logs for free-model rate-limit errors only."""
+    return extract_limit_events(log_dir)[0]
+
+
+def extract_usage_quota_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> list[dict[str, Any]]:
+    """Scan Devin CLI logs for paid usage-quota exhaustion errors only."""
+    return extract_limit_events(log_dir)[1]
 
 
 def build_rate_limit_episodes(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Collapse repeated retry/ACP log lines into rate-limit episodes."""
+    """Collapse repeated retry/ACP log lines into account-scoped rate-limit episodes."""
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for event in events:
+        account_key = event.get("account_key") or f"device:{event.get('device_id') or 'unknown-device'}"
         if event.get("reset_at_epoch"):
-            key = f"reset-{event['reset_at_epoch']}"
+            key = f"{account_key}|reset-{event['reset_at_epoch']}"
         else:
-            key = f"unreset-{event['timestamp_epoch'] // 3600}"
+            key = f"{account_key}|unreset-{event['timestamp_epoch'] // 3600}"
         groups[key].append(event)
 
     episodes: list[dict[str, Any]] = []
@@ -404,10 +493,14 @@ def build_rate_limit_episodes(events: list[dict[str, Any]]) -> list[dict[str, An
         first, last = items[0], items[-1]
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
         sessions = sorted({row["session_id"] for row in items if row.get("session_id")})
+        devices = sorted({row["device_id"] for row in items if row.get("device_id")})
+        account_keys = sorted({row["account_key"] for row in items if row.get("account_key")})
         sources = sorted({Path(row["source_file"]).name for row in items})
         episodes.append(
             {
                 "episode_id": digest,
+                "account_key": account_keys[0] if len(account_keys) == 1 else "unknown-account",
+                "device_ids": ",".join(devices),
                 "first_seen_utc": first["timestamp_utc"],
                 "first_seen_epoch": first["timestamp_epoch"],
                 "first_seen_local": first["timestamp_local"],
@@ -423,4 +516,57 @@ def build_rate_limit_episodes(events: list[dict[str, Any]]) -> list[dict[str, An
                 "message": first["message"],
             }
         )
+    return sorted(episodes, key=lambda row: row["first_seen_epoch"])
+
+
+def build_usage_quota_episodes(events: list[dict[str, Any]], gap_seconds: int = 900) -> list[dict[str, Any]]:
+    """Collapse nearby paid-quota log lines into account-scoped hit episodes.
+
+    Paid quota errors do not include a reset timestamp. The small time-gap rule
+    is observational de-duplication only; it does not claim to know the server's
+    daily/weekly quota boundary. Clustering is per account so simultaneous hits
+    on different accounts/devices are not merged incorrectly.
+    """
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for event in sorted(events, key=lambda row: row["timestamp_epoch"]):
+        account_key = event.get("account_key") or f"device:{event.get('device_id') or 'unknown-device'}"
+        quota_period = event.get("quota_period") or "unknown"
+        grouped[(account_key, quota_period)].append(event)
+
+    episodes: list[dict[str, Any]] = []
+    for (account_key, quota_period), account_events in grouped.items():
+        clusters: list[list[dict[str, Any]]] = []
+        for event in account_events:
+            if clusters and event["timestamp_epoch"] - clusters[-1][-1]["timestamp_epoch"] <= gap_seconds:
+                clusters[-1].append(event)
+            else:
+                clusters.append([event])
+
+        for items in clusters:
+            first, last = items[0], items[-1]
+            digest = hashlib.sha256(
+                f"paid-quota|{account_key}|{quota_period}|{first['timestamp_epoch']}|{last['timestamp_epoch']}|{len(items)}".encode("utf-8")
+            ).hexdigest()[:24]
+            sessions = sorted({row["session_id"] for row in items if row.get("session_id")})
+            devices = sorted({row["device_id"] for row in items if row.get("device_id")})
+            account_keys = sorted({row["account_key"] for row in items if row.get("account_key")})
+            sources = sorted({Path(row["source_file"]).name for row in items})
+            episodes.append(
+                {
+                    "episode_id": digest,
+                    "account_key": account_keys[0] if len(account_keys) == 1 else "unknown-account",
+                    "device_ids": ",".join(devices),
+                    "quota_period": quota_period,
+                    "first_seen_utc": first["timestamp_utc"],
+                    "first_seen_epoch": first["timestamp_epoch"],
+                    "first_seen_local": first["timestamp_local"],
+                    "last_seen_utc": last["timestamp_utc"],
+                    "last_seen_epoch": last["timestamp_epoch"],
+                    "last_seen_local": last["timestamp_local"],
+                    "event_count": len(items),
+                    "session_ids": ",".join(sessions),
+                    "source_files": ",".join(sources),
+                    "message": first["message"],
+                }
+            )
     return sorted(episodes, key=lambda row: row["first_seen_epoch"])

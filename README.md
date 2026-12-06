@@ -2,19 +2,23 @@
 
 本仓库从本机 Devin Desktop/CLI 的本地记录中提取 token 用量，写入 SQLite，并生成中文 Markdown 分析报告。当前重点问题是：
 
-- Devin free model rate limit 的首次命中时间与服务端提示重置时间；
-- 当天截至 limit、limit 前最近 24 小时、当天全量、全部已导入历史的 token 分布；
+- Devin free model rate limit 的首次命中时间与服务端提示重置时间，以及付费 daily/weekly usage quota 命中时间（两类限额严格分开）；
+- 今天（本机自然日）、限额日截至 limit、limit 前最近 24 小时、限额日全量、全部已导入历史的 token 分布；
 - 普通输入/写入、输出、缓存读取、缓存写入（已上报部分）；
 - 项目、模型、session、小时、分钟与项目分钟速率分布；
 - 日/周/月汇总及环比、周同比、年同比字段；
-- 相邻两次 free model 限额之间的时间间隔、reset 后 token 消耗、单窗口与滑动平滑等效恢复速率；
+- 相邻两次 free model 限额之间的时间间隔、reset 后免费 SWE token 消耗、单窗口与滑动平滑等效恢复速率；
+- 付费 usage quota 命中前后的付费 Claude 用量滚动/日历对照窗口；
 - 限额命中时的 24h 滑动窗口与自然日累计对照，用于评估可能的上限口径；
 - WebUI 中按日/周/月选择具体周期，并查看对应环比、上周/上月/去年同期；
-- WebUI token 精确/示意显示切换（示意：K/m/b）与 UTC / UTC+8 时间显示切换。
+- 多设备、多账号 token 聚合：按设备、按账号、按设备×账号查看全部已汇聚事实；
+- 可选 PostgreSQL 双向最终一致同步：本地 SQLite 先写入，设备间异步交换不可变事实；
+- WebUI token 精确/示意显示切换（示意：K/m/b）与 UTC / UTC+8 时间显示切换；
+- Windows WebUI 后台静默一键启动、重复启动复用，以及界面内显式关闭服务。
 
 ## 隐私边界
 
-本工具**不会**导出 prompt、assistant 正文、工具输入/输出、会话标题或代码内容。`usage_events` 只保留 request/session 标识、时间、模型、项目路径与 token/延迟指标。
+本工具**不会**把 prompt、assistant 正文、工具输入/输出、会话标题、登录邮箱、API key 或代码内容写入 SQLite、PostgreSQL、Markdown 报告或其他可提交产物。`usage_events` 只保留 request/session 标识、设备/账号 opaque id、时间、模型、项目路径与 token/延迟指标。账号显示默认是团队名加 opaque user id 前缀，不使用邮箱。为了让 WebUI 的 Session Top 与 Devin 侧栏一致，localhost `/api/dashboard` 会在每次响应时从源 `sessions.db` 只读查询 session id → title 映射；标题只存在于本次 loopback API 响应和浏览器页面中，不落盘，也不会返回给非 loopback 客户端。
 
 `cache_creation_tokens` 对 SWE 系列 generation 当前基本为 `null`。SQLite 和报告中的“缓存写入”只是已上报部分；不能把 SWE 行中的 0 理解为服务端一定没有发生缓存写入。报告同时给出字段覆盖率。
 
@@ -22,7 +26,7 @@
 
 - Windows 本机已安装 Devin，并存在 `%APPDATA%\Devin\cli\sessions.db`；
 - Python 运行与测试必须通过 [uv](https://docs.astral.sh/uv/) 管理的本项目虚拟环境，不依赖、不污染全局 Python；
-- 无第三方运行时 Python 依赖，仅使用标准库。
+- 本地单设备模式不需要数据库服务；启用多设备汇聚时需要一台可访问的 PostgreSQL，以及已安装的 `psycopg` 依赖（由 `uv sync` 管理）。数据库、角色和正向授权初始化见 [docs/POSTGRESQL_SETUP.md](docs/POSTGRESQL_SETUP.md)。PostgreSQL 连接串只通过参数/环境变量/本地配置文件提供，不写入仓库。
 
 ## 初始化与运行
 
@@ -44,17 +48,35 @@ uv run python scripts/devin_tokens.py all
 - SQLite：`data/devin_tokens.sqlite`
 - 中文报告：`reports/devin_token_report.md`
 
-重复执行会重新扫描 Devin 当前本地记录，重建明细与聚合表；`import_runs` 会保留每次导入审计记录。
+重复执行会重新扫描 Devin 当前本地记录，并按**本机设备**替换本地事实；已经从 PostgreSQL 拉取的其他设备事实会被保留。`import_runs` 会保留每次导入审计记录。配置 PostgreSQL 后，`all` 会先推送本机 outbox、再拉取其他设备事实，然后重建聚合与报告；PostgreSQL 临时不可用不会阻断本地导入/分析。
 
 ## WebUI
 
-生成数据后启动本地 WebUI：
+生成数据后，Windows 下推荐先在仓库根目录执行一次快捷方式安装脚本：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-webui-shortcut.ps1
+```
+
+它会在当前用户桌面生成 `Devin Token WebUI.lnk`。之后双击该快捷方式即可启动后台静默 WebUI 并自动打开浏览器，不会留下可误关闭的前台 cmd/PowerShell 窗口；重复双击不会启动多份服务，只会复用已运行实例。快捷方式使用 `powershell.exe -WindowStyle Hidden` 调用 `scripts/start-webui.ps1`；由于 Windows 默认不把 `.ps1` 配置成可直接双击执行，日常入口应是生成的 `.lnk` 而不是直接双击 `.ps1`。
+
+运行时日志和 PID 元数据分别写入 `data/webui-service.log` 与 `data/webui-service.json`（均为本地忽略文件）。首次使用至少需先执行 `uv run devin-tokens all` 生成数据库；如果 `.venv` 尚不存在，启动脚本会先尝试隐藏执行 `uv sync`。启动失败且没有可见控制台时，`scripts/start-webui.ps1` 会弹出错误对话框。
+
+也可以在终端手动管理后台服务：
+
+```bash
+uv run python scripts/webui_service.py start --no-browser
+uv run python scripts/webui_service.py status
+uv run python scripts/webui_service.py stop
+```
+
+调试时仍可前台启动：
 
 ```bash
 uv run devin-tokens serve
 ```
 
-默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 周期分析 / 限流分析”三个页面；“同步数据”按钮会增量合并源数据库中截至上一完整分钟的 generation，并重算聚合与报告。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。
+默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 设备/账号 / 周期分析 / 限流分析”四个页面；“同步数据”按钮会增量合并源数据库中截至上一完整分钟的 generation，并重算聚合与报告；“关闭服务”按钮会请求 localhost 后端优雅退出，适用于后台静默服务和前台服务，避免关闭浏览器标签页后遗留不可见进程。启用 PostgreSQL 后，前台 `serve` 或后台服务会同时运行异步同步 worker；“设备/账号”页展示待推送数、最近错误与拉取水位。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。Session Top 以用户可见标题显示，内部 session id 仅保留在 tooltip 与 API 字段中；标题映射是 loopback 请求下的运行时只读注释，不进入 SQLite 或报告。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。停机接口仅接受 loopback 客户端且要求内部确认头，降低被浏览器跨站请求误触发的风险。
 
 ## 测试与验证
 
@@ -75,20 +97,85 @@ uv run devin-tokens all \
   --report-path reports/devin_token_report.md
 ```
 
+## 多设备 / PostgreSQL 最终一致同步
+
+本地 SQLite 仍是每台设备的主存储与离线可用副本；PostgreSQL 只作为设备间异步交换中心。同步模型是双向 store-and-forward：
+
+1. 本机导入把事实写入 SQLite，同时写入 `sync_outbox`；
+2. `all` 或 `sync` 尝试把 outbox 幂等 upsert 到 PostgreSQL；
+3. 同一事务周期再按中心 `sync_seq` 水位拉取其他设备事实，写入本地并重建聚合；
+4. PostgreSQL 失败只记录状态并保留 outbox，之后自动重试；`serve` 会按间隔后台重试；
+5. 拉取带有小 overlap 并周期性 full reconciliation，以缓解序列提交顺序导致的漏拉。
+
+配置优先级：CLI 参数 > 环境变量 > 用户级本地配置文件（Windows 默认 `%APPDATA%\\devin-token-analytics\\config.json`；也可用 `DEVIN_TOKENS_CONFIG` 指定路径）。该文件在仓库外，不要把真实 DSN 提交到仓库。
+
+PostgreSQL 数据库、角色和权限有两种初始化路径：pgacl-preset provisioning 服务（当前部署，一次性 token 签发项目库与分级账号）或管理员手动执行 `scripts/pgsql/` 中的 SQL（自托管后备）。本项目不会自动执行这些 SQL。分级角色是管理员/迁移账号、运行时同步账号（`SELECT/INSERT/UPDATE` + sequence `USAGE`，无 `DELETE`、无 DDL）和只读账号；初始化只包含项目对象的正向授权，不做批量撤销权限，也不触碰其他数据库；严格跨库连接级隔离属于数据库管理员的集群/pg_hba 配置边界。完整步骤见 [docs/POSTGRESQL_SETUP.md](docs/POSTGRESQL_SETUP.md)。
+
+数据库密码只存 Windows 凭据管理器，配置与命令行只出现凭据标识（target 名）；应用连接时在内存读取用户名/密码并注入 DSN。日常同步使用运行时账号凭据标识，写入用户级配置后无需额外参数：
+
+```bash
+uv run devin-tokens all
+```
+
+项目默认**不会**在同步时执行 PostgreSQL DDL。DDL migration 只能通过 CLI 单次显式传入 `--pg-manage-schema` 开启，不能通过长期 config/env 开启。首次初始化或 schema 升级时，才用管理员/迁移账号凭据显式执行一次：
+
+```bash
+uv run devin-tokens sync \
+  --pg-dsn "postgresql://host:5432/devin_token_analytics" \
+  --pg-schema devin_tokens \
+  --pg-manage-schema \
+  --pg-password-credential "<管理员凭据 target>"
+```
+
+普通同步配置示例：
+
+```bash
+# 等价环境变量（DSN 不含密码，密码经凭据标识注入）
+export DEVIN_TOKENS_PG_DSN="postgresql://host:5432/devin_token_analytics"
+export DEVIN_TOKENS_PG_SCHEMA="devin_tokens"
+export DEVIN_TOKENS_PG_PASSWORD_CREDENTIAL="<运行时账号 Windows 凭据 target>"
+
+# 显式触发一次同步；--full-pg-sync 可强制全 key 对账
+uv run devin-tokens sync --full-pg-sync
+
+# 单设备离线运行或临时禁用同步
+uv run devin-tokens all --no-pg-sync
+```
+
+用户级 `config.json` 示例（实际键名带 `pg_` 前缀）：
+
+```json
+{
+  "pg_dsn": "postgresql://host:5432/devin_token_analytics",
+  "pg_schema": "devin_tokens",
+  "pg_password_credential": "<运行时账号 Windows 凭据 target>",
+  "pg_sync_interval_seconds": 60
+}
+```
+
+`pg_dsn` 使用 `postgresql://` URI 形式且不含用户名/密码；也可以不用凭据机制、直接放带密码的完整 DSN，但密码绝不得进入仓库。
+
+设备身份优先使用 `--device-id` / `DEVIN_TOKENS_DEVICE_ID` 覆盖；默认使用 Devin 的 `%APPDATA%/Devin/cli/installation_id`。可选 `--device-label` / `DEVIN_TOKENS_DEVICE_LABEL` 用于显示名。账号归因是本地证据的 best-effort：优先使用 Devin desktopShell 的 session→org 注解；无注解时使用导入时 active account fallback。它用于本地聚合，不应被解读为服务端精确账单归因。多设备日期/周聚合按生成分析设备的本机时区从 epoch 重算；各事实的原始 `finished_at_local` 仅作导入设备观察值保留。
+
 ## SQLite 主要表
 
 | 表 | 内容 |
 |---|---|
-| `usage_events` | 按 `request_id` 去重后的 generation 明细 |
-| `rate_limit_events` | 逐条 free model rate limit 日志证据 |
-| `rate_limit_episodes` | 按 reset 时间折叠后的限额事件 |
-| `summary_scopes` | 今天截至 limit、limit 前 24h、今天全量、全部历史等口径 |
+| `usage_events` | 单设备内按 `request_id` 去重后的 generation 明细；`event_key=device+request`，含设备与 best-effort 账号维度 |
+| `rate_limit_events` | 逐条 free model rate limit 日志证据；`event_key` 按设备 namespace |
+| `rate_limit_episodes` | 按设备/账号分组后按 reset 时间折叠的免费限额事件 |
+| `usage_quota_events` / `usage_quota_episodes` | 逐条付费 usage quota 日志证据及按设备/账号短时间间隔折叠的命中事件 |
+| `devices` / `accounts` | 已复制设备与账号元数据；账号标签不含邮箱 |
+| `sync_outbox` / `sync_meta` | PostgreSQL store-and-forward 待推送队列与同步水位/状态 |
+| `summary_scopes` | 今天（自然日）、限额日截至 limit、limit 前 24h、限额日全量、全部历史等口径 |
 | `summary_project` / `summary_model` / `summary_session` | 各口径下项目/模型/session 汇总 |
+| `summary_device` / `summary_account` / `summary_device_account` | 各口径下设备/账号/设备×账号汇总 |
 | `usage_daily` / `usage_weekly` / `usage_monthly` | 零填充日/周/月汇总 |
 | `usage_hourly` / `usage_minute` / `usage_project_minute` | 小时、分钟、项目分钟速率序列 |
 | `period_comparisons` | 日/周/月环比、周同比、年同比字段 |
-| `rate_limit_recovery` | 相邻限额间隔、reset 后消耗、单窗口/平滑恢复速率 |
-| `rate_limit_windows` | 每次限额命中时的滚动24h与自然日累计对照 |
+| `rate_limit_recovery` | 相邻免费限额间隔、reset 后免费 SWE 消耗、单窗口/平滑恢复速率 |
+| `rate_limit_windows` | 每次免费限额命中时的滚动24h与自然日累计对照（仅免费 SWE） |
+| `usage_quota_windows` | 每次付费 quota 命中时的 paid Claude rolling/日历对照窗口 |
 | `import_runs` | 导入审计与数据质量统计 |
 
 ## Token 口径
@@ -98,4 +185,4 @@ context_input_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
 total_tokens         = context_input_tokens + output_tokens
 ```
 
-`total_tokens` 是模型侧总处理量，不是厂商账单口径；免费限额可能使用服务端未暴露的权重、窗口或模型分组。速率桶按 generation 完成时间归因，分钟/小时 `tok/s` 是桶内 token 数除以桶秒数。`rate_limit_recovery` 的“估算恢复 total/h”是 reset 后完成 generation 消耗除以实际可运行小时数的观察折算值，不是官方配额恢复速率。周期分析中的“上月同期”对不存在日数会回退到上月最后一日并明确备注；超出本地导入范围的参考周期不会按 0 计算。
+`total_tokens` 是模型侧总处理量，不是厂商账单口径；免费限额可能使用服务端未暴露的权重、窗口或模型分组。速率桶按 generation 完成时间归因，分钟/小时 `tok/s` 是桶内 token 数除以桶秒数。`rate_limit_recovery` 的“估算恢复 total/h”是 reset 后完成的免费 SWE generation 消耗除以实际可运行小时数的观察折算值，不是官方配额恢复速率。当前按启发式把 `swe-*` 归为免费限额相关、`claude-*` 归为付费 quota 相关、`compactor`/未知不归因；这是本地观测映射，不是官方计费文档。周期分析中的“上月同期”对不存在日数会回退到上月最后一日并明确备注；超出本地导入范围的参考周期不会按 0 计算。

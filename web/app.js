@@ -1,6 +1,8 @@
 const $ = (id) => document.getElementById(id);
 
-const state = { data: null, tokenMode: "precise", timeMode: "local" };
+const state = { data: null, tokenMode: "precise", timeMode: "local", serverStopped: false };
+const SHUTDOWN_HEADER = 'X-Devin-Token-Analytics-Shutdown';
+const SHUTDOWN_HEADER_VALUE = 'confirmed';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -82,12 +84,12 @@ function scopeMap() {
   return Object.fromEntries((state.data.scopes || []).map((row) => [row.scope, row]));
 }
 
-function firstRecoveryRow(scope = 'all') {
+function firstRecoveryRow(scope = 'free_models') {
   return (state.data.rate_limit_recovery || []).find((row) => row.model_scope === scope) || null;
 }
 
 function recoveryRateText() {
-  const row = firstRecoveryRow('all');
+  const row = firstRecoveryRow();
   return row && row.estimated_recovery_total_tokens_per_hour !== null && row.estimated_recovery_total_tokens_per_hour !== undefined
     ? fmtTok(Math.round(row.estimated_recovery_total_tokens_per_hour))
     : '—';
@@ -111,7 +113,7 @@ function renderRecovery() {
   table($('recovery-intervals'), ['首次命中', '首次 reset', '第二次命中', '命中间隔 min', 'reset后可运行 min'], intervals, '只有一个限额 episode，暂无可比较 pair');
 
   const tokenRows = rows.map((row) => [
-    row.model_scope === 'all' ? '全部模型' : row.model_scope,
+    row.model_scope === 'free_models' ? '全部免费模型' : row.model_scope,
     fmtInt(row.window_generations),
     fmtTok(row.window_input_tokens),
     fmtTok(row.window_output_tokens),
@@ -132,12 +134,16 @@ function renderKpis() {
   const d = state.data;
   const sm = scopeMap();
   const trailing = sm.trailing_24h_to_limit_all || {};
-  const todayLimit = sm.today_through_limit_all || {};
+  const currentFree = sm.current_day_free || {};
+  const currentPaid = sm.current_day_paid || {};
+  const limitDay = sm.today_through_limit_all || {};
   const ep = d.rate_limit_episode || {};
   $('kpis').innerHTML = [
     card('首次命中限额', shortTime(ep.first_seen_local), ep.reset_at_local ? `reset ${shortTime(ep.reset_at_local)}` : '无 reset', 'warn'),
+    card('今日免费 total', fmtTok(currentFree.total_tokens), `${fmtInt(currentFree.generations)} generations · SWE`),
+    card('今日付费 total', fmtTok(currentPaid.total_tokens), `${fmtInt(currentPaid.generations)} generations · Claude`),
+    card('限额日截至 limit total', fmtTok(limitDay.total_tokens), `${fmtInt(limitDay.generations)} generations`),
     card('限额前 24h total', fmtTok(trailing.total_tokens), `${fmtInt(trailing.generations)} generations`),
-    card('当天截至 limit total', fmtTok(todayLimit.total_tokens), `${fmtInt(todayLimit.generations)} generations`),
     card('24h 缓存读取占比', fmtShare(trailing.cache_read_share), `${fmtTok(trailing.cache_read_tokens)} cache read`),
     card('等效恢复速率', recoveryRateText(), 'total tokens / hour（观察折算）'),
   ].join('');
@@ -163,7 +169,9 @@ function renderLimit() {
 }
 
 function renderScopes() {
-  const rows = (state.data.scopes || []).map((r) => [
+  const rows = (state.data.scopes || [])
+    .filter((r) => !String(r.scope || '').endsWith('_swe_2_1_max'))
+    .map((r) => [
     r.label,
     fmtInt(r.generations),
     fmtTok(r.input_tokens),
@@ -192,7 +200,7 @@ function renderProjectBars() {
 }
 
 function renderComposition() {
-  const r = scopeMap().trailing_24h_to_limit_all || {};
+  const r = scopeMap().current_day_all || {};
   const total = r.total_tokens || 0;
   const parts = [
     ['普通输入/写入', r.input_tokens || 0, 'input'],
@@ -223,9 +231,39 @@ function renderProjectTable() {
   table($('project-table'), ['项目', 'total', 'gen', '输入', '输出', '缓存读', '缓存写(已报)', '缓存读率', '平均输出 tok/s', '峰值分钟 total tok/s', '峰值分钟'], rows);
 }
 
+function billingCategory(model) {
+  const value = String(model || '').toLowerCase();
+  if (value.startsWith('swe-')) return '免费/SWE';
+  if (value.startsWith('claude-')) return '付费/Claude';
+  if (value === 'compactor') return '内部/未归类';
+  return '未知';
+}
+
+function renderUsageQuota() {
+  const episodes = (state.data.usage_quota_episodes || []).map((r) => [
+    shortTime(r.first_seen_local), r.quota_period, fmtInt(r.event_count), r.session_ids || '—', r.message || '—'
+  ]);
+  table($('quota-episodes'), ['首次命中', 'quota', '事件数', 'session', '原始错误'], episodes, '未发现付费 usage quota 事件');
+  const wanted = (r) => (r.quota_period === 'daily' && ['rolling_24h', 'calendar_day'].includes(r.window_type)) ||
+    (r.quota_period === 'weekly' && ['rolling_7d', 'calendar_week'].includes(r.window_type));
+  const windows = (state.data.usage_quota_windows || []).filter(wanted).map((r) => [
+    shortTime(r.hit_local), r.quota_period, r.window_type, fmtInt(r.generations), fmtTok(r.context_input_tokens), fmtTok(r.output_tokens), fmtTok(r.total_tokens)
+  ]);
+  table($('quota-windows'), ['命中时间', 'quota', '窗口', 'gen', '上下文输入', '输出', 'paid total'], windows, '无付费 quota 对照窗口');
+}
+
+function sessionDisplayCell(row) {
+  const sessionId = String(row.session_id || '(unknown)');
+  const title = String(row.session_title || '').trim();
+  const primary = title || sessionId;
+  const tooltip = `${primary}\n内部 ID：${sessionId}`;
+  return `<span class="session-cell" title="${esc(tooltip)}"><span class="session-title">${esc(primary)}</span></span>`;
+}
+
 function renderModelsSessions() {
   const models = (state.data.models || []).map((r) => [
     r.generation_model,
+    billingCategory(r.generation_model),
     fmtTok(r.total_tokens),
     fmtInt(r.generations),
     fmtTok(r.input_tokens),
@@ -235,10 +273,10 @@ function renderModelsSessions() {
     fmtFloat(r.avg_output_tps),
     fmtFloat(r.p95_total_time_ms, 0),
   ]);
-  table($('model-table'), ['模型', 'total', 'gen', '输入', '输出', '缓存读', '缓存读率', '平均输出 tok/s', 'p95 ms'], models);
+  table($('model-table'), ['模型', '计费类别', 'total', 'gen', '输入', '输出', '缓存读', '缓存读率', '平均输出 tok/s', 'p95 ms'], models);
 
   const sessions = (state.data.sessions || []).slice(0, 15).map((r) => [
-    r.session_id,
+    sessionDisplayCell(r),
     r.project_name,
     r.models || '—',
     fmtTok(r.total_tokens),
@@ -246,7 +284,54 @@ function renderModelsSessions() {
     fmtShare(r.cache_read_share),
     fmtFloat(r.avg_output_tps),
   ]);
-  table($('session-table'), ['session', '项目', '模型', 'total', 'gen', '缓存读率', '平均输出 tok/s'], sessions);
+  table($('session-table'), ['session 标题', '项目', '模型', 'total', 'gen', '缓存读率', '平均输出 tok/s'], sessions);
+}
+
+function rowsForScope(rows, scope) {
+  return (rows || []).filter((row) => row.scope === scope);
+}
+
+function shortKey(value) {
+  const text = String(value || '');
+  return text.length > 30 ? `${text.slice(0, 18)}…${text.slice(-8)}` : text;
+}
+
+function dimensionCell(label, key) {
+  return `<span title="${esc(key)}">${esc(label || shortKey(key))}</span>`;
+}
+
+function renderDimensions() {
+  const scope = $('dimension-scope')?.value || 'current_day_all';
+  const deviceRows = rowsForScope(state.data.devices, scope).map((r) => [
+    dimensionCell(r.device_label, r.device_id),
+    fmtTok(r.total_tokens), fmtInt(r.generations), fmtInt(r.sessions), fmtInt(r.accounts),
+    fmtTok(r.input_tokens), fmtTok(r.output_tokens), fmtTok(r.cache_read_tokens), shortTime(r.last_finished_at_local),
+  ]);
+  table($('device-table'), ['设备', 'total', 'gen', 'session', '账号数', '输入', '输出', '缓存读', '最近 generation'], deviceRows, '无设备数据');
+
+  const accountRows = rowsForScope(state.data.accounts, scope).map((r) => [
+    dimensionCell(r.account_label, r.account_key),
+    fmtTok(r.total_tokens), fmtInt(r.generations), fmtInt(r.sessions), fmtInt(r.devices),
+    fmtTok(r.input_tokens), fmtTok(r.output_tokens), fmtTok(r.cache_read_tokens), shortTime(r.last_finished_at_local),
+  ]);
+  table($('account-table'), ['账号', 'total', 'gen', 'session', '设备数', '输入', '输出', '缓存读', '最近 generation'], accountRows, '无账号数据');
+
+  const crossRows = rowsForScope(state.data.device_accounts, scope).map((r) => [
+    dimensionCell(r.device_label, r.device_id), dimensionCell(r.account_label, r.account_key),
+    fmtTok(r.total_tokens), fmtInt(r.generations), fmtInt(r.sessions), fmtTok(r.input_tokens), fmtTok(r.output_tokens), fmtTok(r.cache_read_tokens),
+  ]);
+  table($('device-account-table'), ['设备', '账号', 'total', 'gen', 'session', '输入', '输出', '缓存读'], crossRows, '无设备×账号数据');
+
+  const sync = state.data.sync_status || {};
+  const pgConfigured = sync.pg_sync_configured === '1';
+  const error = pgConfigured && sync.pg_last_error ? `<p class="negative">最近错误：${esc(sync.pg_last_error)}（${esc(shortTime(sync.pg_last_error_at_utc))}）</p>` : '';
+  $('pg-status').innerHTML = `<dl class="kv">
+    <div><dt>本机设备</dt><dd>${esc(sync.local_device_label || '—')} <span class="muted">${esc(shortKey(sync.local_device_id))}</span></dd></div>
+    <div><dt>待推送事实</dt><dd>${esc(fmtInt(sync.pending_rows))}</dd></div>
+    <div><dt>最近成功</dt><dd>${esc(sync.pg_last_success_at_utc ? shortTime(sync.pg_last_success_at_utc) : '尚未成功/未配置')}</dd></div>
+    <div><dt>拉取水位</dt><dd>${esc(sync.pg_last_pull_seq || '0')}</dd></div>
+    <div><dt>schema</dt><dd>${esc(sync.pg_sync_schema || '—')}</dd></div>
+  </dl>${error}<p class="muted">SQLite 是先决写入点；PostgreSQL 失败会保留 outbox 并自动重试。双向模式下远端设备事实会拉回本地后重建聚合。</p>`;
 }
 
 function lineChart(rows, key, container) {
@@ -308,9 +393,13 @@ function comparisonsBy(type) {
   return Object.fromEntries((state.data.comparisons || []).filter((r) => r.period_type === type).map((r) => [r.period_key, r]));
 }
 
+function periodRowsNewestFirst(rows) {
+  return [...(rows || [])].sort((a, b) => Number(b.period_start_epoch || 0) - Number(a.period_start_epoch || 0));
+}
+
 function renderPeriods() {
   const cd = comparisonsBy('daily');
-  const dailyRows = (state.data.daily || []).map((r) => {
+  const dailyRows = periodRowsNewestFirst(state.data.daily).map((r) => {
     const c = cd[r.period_key] || {};
     return [
       r.period_key,
@@ -330,14 +419,14 @@ function renderPeriods() {
   table($('daily-table'), ['日期', 'total', 'gen', '输入', '输出', '缓存读', '缓存写', '缓存读率', '环比', '周同比', '年同比', '边界'], dailyRows);
 
   const cw = comparisonsBy('weekly');
-  const weeklyRows = (state.data.weekly || []).map((r) => {
+  const weeklyRows = periodRowsNewestFirst(state.data.weekly).map((r) => {
     const c = cw[r.period_key] || {};
     return [r.period_key, fmtTok(r.total_tokens), fmtInt(r.generations), fmtInt(r.input_tokens), fmtInt(r.output_tokens), fmtInt(r.cache_read_tokens), fmtShare(r.cache_read_share), fmtPct(c.prev_change_pct), fmtPct(c.year_ago_change_pct), r.is_partial ? '是' : '否'];
   });
   table($('weekly-table'), ['周', 'total', 'gen', '输入', '输出', '缓存读', '缓存读率', '环比', '年同比', '边界'], weeklyRows);
 
   const cm = comparisonsBy('monthly');
-  const monthlyRows = (state.data.monthly || []).map((r) => {
+  const monthlyRows = periodRowsNewestFirst(state.data.monthly).map((r) => {
     const c = cm[r.period_key] || {};
     return [r.period_key, fmtTok(r.total_tokens), fmtInt(r.generations), fmtInt(r.input_tokens), fmtInt(r.output_tokens), fmtInt(r.cache_read_tokens), fmtShare(r.cache_read_share), fmtPct(c.prev_change_pct), fmtPct(c.year_ago_change_pct), r.is_partial ? '是' : '否'];
   });
@@ -359,18 +448,18 @@ function renderPeriodTables() {
   const makeRows = (rows) => rows.map((r) => [
     r.period_key, fmtTok(r.total_tokens), fmtInt(r.generations), fmtTok(r.input_tokens), fmtTok(r.output_tokens), fmtTok(r.cache_read_tokens), fmtShare(r.cache_read_share), r.is_partial ? '是' : '否'
   ]);
-  table($('daily-table'), ['日期','total','gen','输入','输出','缓存读','缓存读率','边界'], makeRows(state.data.daily || []));
-  table($('weekly-table'), ['周','total','gen','输入','输出','缓存读','缓存读率','边界'], makeRows(state.data.weekly || []));
-  table($('monthly-table'), ['月','total','gen','输入','输出','缓存读','缓存读率','边界'], makeRows(state.data.monthly || []));
+  table($('daily-table'), ['日期','total','gen','输入','输出','缓存读','缓存读率','边界'], makeRows(periodRowsNewestFirst(state.data.daily)));
+  table($('weekly-table'), ['周','total','gen','输入','输出','缓存读','缓存读率','边界'], makeRows(periodRowsNewestFirst(state.data.weekly)));
+  table($('monthly-table'), ['月','total','gen','输入','输出','缓存读','缓存读率','边界'], makeRows(periodRowsNewestFirst(state.data.monthly)));
 }
 
 function populatePeriodKeys() {
   const type = $('period-type').value;
-  const rows = state.data[type] || [];
+  const rows = periodRowsNewestFirst(state.data[type]);
   const select = $('period-key');
   const old = select.value;
   select.innerHTML = rows.map((r) => `<option value="${esc(r.period_key)}">${esc(r.period_key)}</option>`).join('');
-  select.value = rows.some((r) => r.period_key === old) ? old : (rows.at(-1)?.period_key || '');
+  select.value = rows.some((r) => r.period_key === old) ? old : (rows[0]?.period_key || '');
 }
 
 async function loadPeriodAnalysis() {
@@ -416,12 +505,14 @@ function renderLimitWindows() {
 function renderAll() {
   renderKpis();
   renderLimit();
+  renderUsageQuota();
   renderRecovery();
   renderScopes();
   renderProjectBars();
   renderComposition();
   renderProjectTable();
   renderModelsSessions();
+  renderDimensions();
   renderTrends();
   renderPeriodTables();
   renderLimitWindows();
@@ -449,6 +540,58 @@ async function load() {
 }
 
 
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function serverLooksStopped() {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    try {
+      await fetch('/api/server-info', { cache: 'no-store' });
+    } catch (_) {
+      return true;
+    }
+    await waitMs(250);
+  }
+  return false;
+}
+
+async function shutdownService() {
+  const button = $('shutdown');
+  const status = $('status');
+  if (!window.confirm('确定关闭后台 WebUI 服务吗？关闭后此页面将无法刷新或同步。')) return;
+  button.disabled = true;
+  button.textContent = '正在关闭…';
+  status.className = 'status';
+  status.textContent = '正在关闭后台服务…';
+  let requestError = null;
+  try {
+    const response = await fetch('/api/shutdown', {
+      method: 'POST',
+      headers: { [SHUTDOWN_HEADER]: SHUTDOWN_HEADER_VALUE },
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+  } catch (error) {
+    requestError = error;
+  }
+
+  if (await serverLooksStopped()) {
+    state.serverStopped = true;
+    status.className = 'status ok';
+    status.textContent = '后台服务已关闭；当前页面只是浏览器中的静态副本，可以直接关闭标签页。';
+    button.textContent = '服务已关闭';
+    $('sync').disabled = true;
+    $('refresh').disabled = true;
+    return;
+  }
+
+  status.className = 'status error';
+  status.textContent = `关闭失败：${requestError ? requestError.message : '服务仍在运行'}`;
+  button.disabled = false;
+  button.textContent = '关闭服务';
+}
+
 async function syncData() {
   const button = $('sync');
   const status = $('status');
@@ -467,13 +610,16 @@ async function syncData() {
     status.className = 'status error';
     status.textContent = `同步失败：${error.message}`;
   } finally {
-    button.disabled = false;
-    button.textContent = '同步数据';
+    if (!state.serverStopped) {
+      button.disabled = false;
+      button.textContent = '同步数据';
+    }
   }
 }
 
 $('refresh').addEventListener('click', load);
 $('sync').addEventListener('click', syncData);
+$('shutdown').addEventListener('click', shutdownService);
 $('time-mode').addEventListener('click', () => {
   state.timeMode = state.timeMode === 'local' ? 'utc' : 'local';
   $('time-mode').textContent = state.timeMode === 'local' ? 'UTC' : 'UTC+8';
@@ -490,5 +636,6 @@ document.querySelectorAll('.tab').forEach((button) => button.addEventListener('c
 }));
 $('period-type').addEventListener('change',()=>{populatePeriodKeys();loadPeriodAnalysis()});
 $('period-key').addEventListener('change',()=>loadPeriodAnalysis());
+$('dimension-scope').addEventListener('change',renderDimensions);
 $('limit-window-mode').addEventListener('change',renderLimitWindows);
 load();

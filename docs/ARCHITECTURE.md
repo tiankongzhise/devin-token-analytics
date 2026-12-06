@@ -5,39 +5,51 @@
 | 模块 | 职责 |
 |---|---|
 | `extract.py` | 只读扫描 Devin `sessions.db` 与 CLI logs；抽取隐私安全的最小事实；不写对话内容 |
-| `db.py` | SQLite schema、索引、导入替换、聚合表替换 |
-| `analyze.py` | token 汇总、scope、项目/模型/session、period、bucket、同环比 |
+| `identity.py` | 解析 Devin installation id、account/org opaque id、session→org 注解；生成设备命名空间 event key 与 best-effort 账号归因 |
+| `config.py` | CLI/环境变量/本地忽略配置文件解析；PostgreSQL DSN 不进入仓库 |
+| `db.py` | SQLite schema、additive migration、设备作用域导入替换、outbox 队列、聚合表替换 |
+| `pgsql_sync.py` | PostgreSQL 只读 schema readiness 检查、显式 opt-in DDL migration、幂等 upsert 推送、水位/overlap 拉取、周期全 key 对账、后台 worker |
+| `analyze.py` | token 汇总、scope、设备/账号/项目/模型/session、period、bucket、同环比；限额窗口按服务端账号维度分组（同一账号跨设备共享） |
 | `report.py` | 中文 Markdown 报告 |
-| `cli.py` | `import` / `analyze` / `report` / `all` / `serve` 编排 |
-| `webserver.py` + `web/` | localhost WebUI；JSON API 直接查询 SQLite，前端为原生 HTML/CSS/JS |
+| `cli.py` | `import` / `analyze` / `report` / `sync` / `all` / `serve` 编排 |
+| `webserver.py` + `web/` | localhost WebUI；JSON API 直接查询 SQLite，前端为原生 HTML/CSS/JS；session 标题仅作运行时显示注释 |
+| `scripts/webui_service.py` + `scripts/start-webui.ps1` + `scripts/install-webui-shortcut.ps1` | Windows 后台静默 WebUI 启动、桌面一键快捷方式、状态检查与停止；不产生常驻前台 cmd/PowerShell 窗口 |
 | `scripts/devin_tokens.py` | 源码树开发入口 |
+| `scripts/pgsql/*.sql` | 由管理员手动执行的 PostgreSQL 建库、建角色与正向授权资产；应用不读取或自动执行 |
 | `notebooks/` | 可选交互式查看，不作为唯一真相 |
 
 ## 数据流
 
 ```text
-Devin sessions.db + cli/logs
+Devin sessions.db + cli/logs + Devin local account metadata
         │
         ▼
-extract.py（去 content，request_id 去重）
+extract.py（去 content，单设备 request_id 去重）
         │
         ▼
-usage_events / rate_limit_events / rate_limit_episodes
+identity.py（device namespace + best-effort account attribution）
         │
         ▼
-analyze.py
+SQLite facts + sync_outbox ──push/pull──▶ PostgreSQL exchange schema
+        │                                     │
+        ▼                                     ▼
+usage/rate/quota facts ◀────other devices' immutable replicated facts
         │
         ▼
-summary_* / usage_* / period_comparisons / rate_limit_recovery
+analyze.py（设备/账号维度纳入所有聚合；限额窗口按 account 分组以匹配共享限额）
         │
         ▼
-reports/devin_token_report.md
+summary_* / usage_* / period_comparisons / rate_limit_recovery / usage_quota_windows
+        │
+        ▼
+reports/devin_token_report.md + localhost WebUI
 ```
 
 ## 核心 schema 设计
 
-`usage_events.request_id` 是主键。每行保留：
+`usage_events.event_key` 是主键，格式为 `usage:<sha256(device_id + request_id)>`。`request_id` 只在单设备内去重；全局唯一性由设备 namespace 保证。每行保留：
 
+- device/account opaque dimension 与账号归因方式；
 - session/project/model/finish_reason；
 - started/finished UTC、finished local、epoch、local date；
 - input/output/cache read/cache creation/context/total tokens；
@@ -45,28 +57,59 @@ reports/devin_token_report.md
 - ttft/total time/tpot/reported tps 与派生速率；
 - rows_seen 与 usage_conflict 用于数据质量。
 
-聚合表采用可重建 derived data。每次 `all` 会全量替换明细和聚合表；`import_runs` 追加审计记录。
+日志证据表同样使用设备 namespace 后的 `event_key`；episode 派生键还包含设备与账号，避免多设备/多账号 reset 时间相同造成冲突。`devices`/`accounts` 是可复制元数据，不包含邮箱或 auth token。
+
+全量 `import` 只替换 `device_id` 等于本机设备的事实；已经从 PostgreSQL 拉取的其他设备事实保持不动。新写入的本机事实在同一 SQLite transaction 内进入 `sync_outbox`。聚合表仍是可重建 derived data；`import_runs` 追加审计记录。
+
+## PostgreSQL 双向最终一致
+
+PostgreSQL 不是同步写入依赖；本机 SQLite 永远先成功落盘。同步协议只包含不可变事实与维度元数据的 upsert，不传播删除：
+
+1. 本机事实写入 `sync_outbox`，`sync`/`all`/WebUI worker 批量读取；
+2. 推送端在中心 schema 中执行 `INSERT ... ON CONFLICT DO UPDATE`，中心 `sync_seq` 来自共享 sequence；
+3. 拉取端保存 `pg_last_pull_seq`，按表拉取大于水位的行，并回退 `pull_overlap_seq` 条作为 overlap，缓解 sequence 分配顺序与事务可见性不完全一致的问题；
+4. 首次拉取或显式 `--full-pg-sync` 会全 key 对账；默认按 `DEVIN_TOKENS_PG_SYNC_FULL_RECONCILE_SECONDS` 周期对账。对账只补缺/重发，不删除任何一侧数据；
+5. 被拉取的远端行不会重新进入 outbox，避免复制风暴；只有本机新观察到的事实才会上行；
+6. 网络、权限或 PostgreSQL 故障会把脱敏错误写入 `sync_meta` 并保留 outbox，本地 import/analyze/report/WebUI 继续可用。
+
+PostgreSQL 权限分为人工初始化和运行时同步两层。`scripts/pgsql/01_cluster_init.sql` 与 `scripts/pgsql/02_project_privileges.sql` 只由管理员手动执行，采用正向授权，不做批量权限撤销，也不打开或修改其他数据库；应用代码不读取这些 SQL。日常 DSN 应对应运行时账号，只需要复制表 `SELECT/INSERT/UPDATE` 与 sequence `USAGE`，没有 DDL 或 `DELETE` 授权。`sync` 默认只做只读 schema readiness 检查；只有显式传入 `--pg-manage-schema` 时，才会用 migration/admin DSN 执行 additive DDL。详细操作步骤和严格跨库隔离边界见 `docs/POSTGRESQL_SETUP.md`。
+
+账号归因规则：`session→org` 注解最优先；若注解 org 与当前 active org 相同，则使用当前 active account；否则构造 org-scoped `org-only:<org>` 账号 key。无注解 session 使用导入时 active account fallback，因为这比全局 unknown 更适合当前 Devin 本地数据的证据质量。`localSessionAnnotations.no-devin-account` 显式映射到 `no-devin-account`。这些 key 是本地聚合维度，不是服务端账单主体证明。
 
 ## 时间设计
 
-源数据库 `created_at` 为 Unix 秒；generation metadata 使用 UTC ISO 字符串且可能含纳秒。系统统一裁到微秒并转 UTC epoch。报告按本机时区显示。
+源数据库 `created_at` 为 Unix 秒；generation metadata 使用 UTC ISO 字符串且可能含纳秒。系统统一裁到微秒并转 UTC epoch。报告和跨设备日/周/月聚合按执行分析的本机时区从 epoch 重算；事实行中的 `finished_at_local`/`finished_at_date_local` 是产生该事实的设备观察值。若设备处于不同时区，跨设备“本地日”边界由分析设备决定，这是当前明确的近似口径。
+
+`current_day_*` scope 始终按生成分析时的本机自然日计算，并额外拆出 `current_day_free`（`swe-*`）与 `current_day_paid`（`claude-*`）；`today_through_limit_*`、`today_full_*` 是为兼容既有 key 保留的限额日口径，用户界面标签明确写作“限额日”。因此今天没有触发限额时，今日分布不会错误地沿用昨天/最近限额日窗口。
 
 速率序列按 generation 完成时间落入分钟/小时桶，不把长时间 generation 跨桶摊分。这是明确口径，避免伪精确。
 
 ## WebUI
 
-`serve` 默认只绑定 `127.0.0.1`。`/api/dashboard` 每次请求直接查询 SQLite，因此 WebUI 不需要复制一份 JSON 数据，也不会引入 CSV。静态前端无外部 CDN 依赖。
+`serve` 默认只绑定 `127.0.0.1`。`/api/dashboard` 每次请求直接查询 SQLite，因此 WebUI 不需要复制一份 JSON 数据，也不会引入 CSV。静态前端无外部 CDN 依赖。配置 PostgreSQL 时，`serve` 同时启动 daemon sync worker；`/api/sync` 在完成本机增量合并后唤醒该 worker，而不是在 HTTP 请求内长时间等待远端数据库。设备/账号页展示聚合、pending outbox、最近同步错误和拉取水位。
+
+Session Top 需要与 Devin 侧栏的用户可见标题一致。后端仅在 loopback 客户端请求 `/api/dashboard` 时调用 `read_session_titles()` 从源 `sessions.db` 读取 `sessions.id → sessions.title` 映射，并把它作为 `session_title` 附加到当次 JSON 响应；前端以标题显示、内部 session id 为 tooltip/API 信息。该映射不写入 `usage_events`、`summary_session`、Markdown 报告或任何可提交产物；缺失标题、旧 schema、源库不可读或非 loopback 客户端都回退为内部 id。
+
+Windows 一键入口由两个 PowerShell 脚本组成：用户先运行一次 `scripts/install-webui-shortcut.ps1`，它通过 `WScript.Shell` COM 在当前用户桌面生成 `Devin Token WebUI.lnk`；该 `.lnk` 指向系统 PowerShell，并使用 `-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File .../scripts/start-webui.ps1` 启动。`.ps1` 本身不作为双击入口，因为 Windows 默认不将 `.ps1` 关联为双击执行。
+
+`scripts/start-webui.ps1` 在隐藏 PowerShell 中运行：`.venv` 缺失时它先隐藏执行 `uv sync`，随后使用 `.venv` 中的 `pythonw.exe`（缺失时退回 `python.exe`）执行 `scripts/webui_service.py start`，并用直接子进程的 `WaitForExit()` 获取启动结果；不能使用会等待整个后代进程树的 `Start-Process -Wait`，否则长期运行的 WebUI 服务会让启动脚本无法退出。启动失败时脚本通过 Windows MessageBox 显示错误。服务管理器先探测 `/api/server-info`，已运行则复用；未运行则用分离进程启动 `devin-tokens serve`，stdout/stderr 写入 `data/webui-service.log`，就绪后把服务端实际 PID 写入 `data/webui-service.json` 并打开浏览器；服务正常退出时会在 PID 匹配的情况下清理该元数据。
+
+`POST /api/shutdown` 是 WebUI“关闭服务”按钮和服务管理器共用的优雅停机接口。接口只接受 loopback 客户端，并要求 `X-Devin-Token-Analytics-Shutdown: confirmed` 自定义头；后端先返回响应，再在后台线程调用 `shutdown()`，避免请求处理线程与 `serve_forever()` 死锁。服务使用非 daemon 请求线程，退出前会等待进行中的查询/同步请求结束，降低半途写 SQLite 或报告的风险。该设计保证浏览器标签页关闭与否都不再决定服务生命周期。
 
 ## 安全与隐私
 
 - 只读源数据库；如只读连接失败则复制到临时 snapshot 再读。
 - 不复制源库到仓库。
-- 不导出 message content、thinking、tool_calls、session title。
-- SQLite 输出在仓库内，因为它不含对话正文；如未来要发布远端，应重新审查项目路径和 session id 是否可公开。
+- 不把 message content、thinking、tool_calls、session title、登录邮箱、auth token/API key 写入 SQLite、PostgreSQL、报告或其他可提交产物；session title 只允许在 loopback WebUI 响应中临时出现。
+- `devin.unleash.launchFlags`、plan cache 和 desktopShell annotation 中只提取 opaque account/org/user id 与团队显示名；`windsurfAuthStatus` 等认证材料永远不导入。
+- PostgreSQL DSN 只允许来自 CLI、环境变量或被 gitignore 的本地配置；同步错误会脱敏 password/URL credential。数据库密码优先只存 Windows 凭据管理器：`pg_password_credential` 配置凭据 target 标识，`win_cred.read_generic_credential` 在连接时于内存读取用户名/密码并由 `inject_dsn_credentials` percent-encode 注入 `postgresql://` URI；密码不进入配置文件、命令行参数或日志。
+- SQLite 输出在仓库内，因为它不含对话正文或会话标题；如未来要发布远端，应重新审查项目路径、session id、设备名和 opaque account id 是否可公开。
 
 ## 错误处理与恢复
 
 - 源库缺失：CLI 退出码 2 并提示路径。
 - 坏 gzip/不可读日志：跳过该文件，不阻断 usage 导入。
 - usage metrics 冲突：保留最早行并在 `usage_conflict`/import stats 中计数。
-- schema additive 变化：用 `ALTER TABLE ADD COLUMN` 补充非主键列。
+- SQLite schema additive 变化：用 `ALTER TABLE ADD COLUMN` 补充非主键列；主键结构变化使用版本化 rebuild migration 并保留 legacy 表直到迁移事务结束。PostgreSQL additive DDL 只在显式 `--pg-manage-schema` 的 migration/admin 连接中执行。
+- PostgreSQL 连接/权限/SQL 故障：脱敏后写入 `sync_meta`，outbox 不丢；后台 worker 按配置间隔重试。
+- 拉取水位异常：overlap 与周期 full key reconciliation 只补不删，保证最终一致。

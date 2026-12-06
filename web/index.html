@@ -7,21 +7,30 @@
 <body>
 <header class="topbar">
   <div><h1>Devin Token 用量分析</h1><p class="subtitle">SQLite 驱动的本地报告 · 不导出对话内容</p></div>
-  <nav class="tabs"><button class="tab active" data-page="overview">总览</button><button class="tab" data-page="period">周期分析</button><button class="tab" data-page="limit">限流分析</button></nav>
-  <div class="actions"><button id="time-mode">UTC</button><button id="token-mode">示意</button><button id="sync">同步数据</button><button id="refresh">刷新</button><a class="button secondary" href="/report.md" target="_blank">Markdown</a></div>
+  <nav class="tabs"><button class="tab active" data-page="overview">总览</button><button class="tab" data-page="dimension">设备/账号</button><button class="tab" data-page="period">周期分析</button><button class="tab" data-page="limit">限流分析</button></nav>
+  <div class="actions"><button id="time-mode">UTC</button><button id="token-mode">示意</button><button id="sync">同步数据</button><button id="refresh">刷新</button><a class="button secondary" href="/report.md" target="_blank">Markdown</a><button id="shutdown" class="danger">关闭服务</button></div>
 </header>
 <main>
   <div id="status" class="status">正在载入 dashboard…</div>
 
   <div id="page-overview" class="page">
     <section class="cards" id="kpis"></section>
-    <section class="panel"><div class="panel-title"><h2>核心口径</h2><span class="hint">今天截至首次限额 / 首次限额前24h / 全量历史</span></div><div class="table-wrap" id="scope-table"></div></section>
-    <section class="grid two"><div class="panel"><div class="panel-title"><h2>项目分布</h2><span class="hint">首次限额前 24h</span></div><div id="project-bars"></div></div><div class="panel"><div class="panel-title"><h2>输入/输出组成</h2><span class="hint">首次限额前 24h</span></div><div id="composition"></div></div></section>
-    <section class="panel"><div class="panel-title"><h2>项目明细</h2></div><div class="table-wrap" id="project-table"></div></section>
-    <section class="grid two"><div class="panel"><div class="panel-title"><h2>模型分布</h2></div><div class="table-wrap" id="model-table"></div></div><div class="panel"><div class="panel-title"><h2>Session Top</h2></div><div class="table-wrap" id="session-table"></div></div></section>
-    <section class="panel"><div class="panel-title"><h2>小时趋势</h2><span class="hint">total tokens</span></div><div id="hourly-chart" class="chart"></div><div class="table-wrap" id="hourly-peaks"></div></section>
-    <section class="panel"><div class="panel-title"><h2>最高负载分钟</h2></div><div class="table-wrap" id="minute-peaks"></div></section>
+    <section class="panel"><div class="panel-title"><h2>核心口径</h2><span class="hint">高层计费口径；精确模型见下方“模型分布”</span></div><div class="table-wrap" id="scope-table"></div></section>
+    <section class="grid two"><div class="panel"><div class="panel-title"><h2>项目分布</h2><span class="hint">今天（自然日）</span></div><div id="project-bars"></div></div><div class="panel"><div class="panel-title"><h2>输入/输出组成</h2><span class="hint">今天（自然日）</span></div><div id="composition"></div></div></section>
+    <section class="panel"><div class="panel-title"><h2>项目明细</h2><span class="hint">今天（自然日）</span></div><div class="table-wrap" id="project-table"></div></section>
+    <section class="grid two"><div class="panel"><div class="panel-title"><h2>模型分布</h2><span class="hint">今天（自然日）</span></div><div class="table-wrap" id="model-table"></div></div><div class="panel"><div class="panel-title"><h2>Session Top</h2><span class="hint">今天（自然日）· 标题实时读取不落盘</span></div><div class="table-wrap" id="session-table"></div></div></section>
+    <section class="panel"><div class="panel-title"><h2>小时趋势</h2><span class="hint">全部历史 total tokens；峰值表为今天（自然日）</span></div><div id="hourly-chart" class="chart"></div><div class="table-wrap" id="hourly-peaks"></div></section>
+    <section class="panel"><div class="panel-title"><h2>最高负载分钟</h2><span class="hint">今天（自然日）</span></div><div class="table-wrap" id="minute-peaks"></div></section>
     <section class="panel"><div class="panel-title"><h2>Markdown 原文</h2></div><pre id="markdown" class="markdown">正在载入…</pre></section>
+  </div>
+
+  <div id="page-dimension" class="page hidden">
+    <section class="panel"><div class="panel-title"><h2>设备 / 账号聚合</h2><span class="hint">双向汇聚后的全部已复制事实</span></div>
+      <div class="selectors"><label>口径 <select id="dimension-scope"><option value="current_day_all">今天（自然日）</option><option value="all_history_all">全部已导入历史</option><option value="current_day_free">今天·免费 SWE</option><option value="current_day_paid">今天·付费 Claude</option></select></label></div>
+      <div class="table-wrap" id="device-table"></div><div class="table-wrap" id="account-table"></div><div class="table-wrap" id="device-account-table"></div>
+      <p class="muted">账号归因优先使用 Devin session→org 注解；缺失时使用导入时 active account fallback。账号标签不显示邮箱。</p>
+    </section>
+    <section class="panel"><div class="panel-title"><h2>PostgreSQL 最终一致状态</h2><span class="hint">异步 store-and-forward；失败不影响本地分析</span></div><div id="pg-status"></div></section>
   </div>
 
   <div id="page-period" class="page hidden">
@@ -33,9 +42,10 @@
   </div>
 
   <div id="page-limit" class="page hidden">
-    <section class="panel"><div class="panel-title"><h2>Free model rate limit</h2><span class="hint">首次命中、reset 与证据</span></div><div id="limit-details"></div></section>
-    <section class="panel"><div class="panel-title"><h2>两次限额间隔与恢复估算</h2><span class="hint">单窗口 + 滑动平滑</span></div><div class="table-wrap" id="recovery-intervals"></div><div class="table-wrap" id="recovery-tokens"></div><p class="muted">滑动平滑：最多合并当前及前两个恢复窗口，按 token 总量 ÷ 总可运行小时计算；窗口不足时与单窗口相同。</p></section>
-    <section class="panel"><div class="panel-title"><h2>24h滑动窗口 vs 自然日上限假设</h2><span class="hint">证据对照，不是服务端事实</span></div><div class="selectors"><label>限流口径 <select id="limit-window-mode"><option value="rolling">限流前24小时滑动窗口</option><option value="calendar">自然日累计</option></select></label></div><div class="table-wrap" id="limit-window-table"></div><div id="limit-inference"></div></section>
+    <section class="panel"><div class="panel-title"><h2>Free model rate limit</h2><span class="hint">仅免费 SWE；首次命中、reset 与证据</span></div><div id="limit-details"></div></section>
+    <section class="panel"><div class="panel-title"><h2>付费 usage quota</h2><span class="hint">仅付费 Claude；与 free limit 独立</span></div><div class="table-wrap" id="quota-episodes"></div><div class="table-wrap" id="quota-windows"></div><p class="muted">付费 quota 日志不提供 reset 时间；窗口只是 rolling / 本地日历对照，不是官方账单边界。</p></section>
+    <section class="panel"><div class="panel-title"><h2>两次免费限额间隔与恢复估算</h2><span class="hint">仅免费 SWE；单窗口 + 滑动平滑</span></div><div class="table-wrap" id="recovery-intervals"></div><div class="table-wrap" id="recovery-tokens"></div><p class="muted">滑动平滑：最多合并当前及前两个恢复窗口，按 token 总量 ÷ 总可运行小时计算；窗口不足时与单窗口相同。</p></section>
+    <section class="panel"><div class="panel-title"><h2>24h滑动窗口 vs 自然日上限假设</h2><span class="hint">仅免费 SWE；证据对照，不是服务端事实</span></div><div class="selectors"><label>限流口径 <select id="limit-window-mode"><option value="rolling">限流前24小时滑动窗口</option><option value="calendar">自然日累计</option></select></label></div><div class="table-wrap" id="limit-window-table"></div><div id="limit-inference"></div></section>
   </div>
 </main>
 <script src="/static/app.js" defer></script>

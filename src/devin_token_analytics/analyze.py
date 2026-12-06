@@ -82,8 +82,10 @@ def aggregate_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     total = sums["total_tokens"]
     result: dict[str, Any] = {
         "generations": len(events),
-        "sessions": len({row.get("session_id") for row in events}),
+        "sessions": len({(row.get("device_id"), row.get("session_id")) for row in events}),
         "projects": len({row.get("project_name") for row in events}),
+        "devices": len({row.get("device_id") for row in events}),
+        "accounts": len({row.get("account_key") for row in events}),
         "input_reported_generations": sum(_int(row.get("input_reported")) for row in events),
         "output_reported_generations": sum(_int(row.get("output_reported")) for row in events),
         "cache_read_reported_generations": sum(_int(row.get("cache_read_reported")) for row in events),
@@ -112,11 +114,31 @@ def aggregate_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def billing_category(generation_model: Any) -> str:
+    """Classify the billing/limit system implied by the concrete generation model.
+
+    Devin does not persist a server-side billing category in local metrics, so
+    this is an explicit model-family heuristic. SWE generations are treated as
+    free-model usage; Claude generations are treated as paid usage-quota
+    consumption. Internal/unknown models are kept out of both limit analyses.
+    """
+    model = str(generation_model or "").lower()
+    if model.startswith("swe-"):
+        return "free"
+    if model.startswith("claude-"):
+        return "paid"
+    if model == "compactor":
+        return "internal"
+    return "unknown"
+
+
 def filter_events(
     events: list[dict[str, Any]],
     start_epoch: int | None = None,
     end_epoch: int | None = None,
     model_filter: str | None = None,
+    account_key: str | None = None,
+    device_id: str | None = None,
 ) -> list[dict[str, Any]]:
     def matches(row: dict[str, Any]) -> bool:
         epoch = _int(row.get("finished_at_epoch"))
@@ -124,6 +146,12 @@ def filter_events(
             return False
         if end_epoch is not None and epoch >= end_epoch:
             return False
+        if account_key is not None and (row.get("account_key") or "unknown-account") != account_key:
+            return False
+        if device_id is not None and (row.get("device_id") or "unknown-device") != device_id:
+            return False
+        if model_filter and model_filter.startswith("billing:"):
+            return billing_category(row.get("generation_model")) == model_filter.removeprefix("billing:")
         if model_filter == "swe-2-family":
             return str(row.get("generation_model") or "").startswith("swe-2")
         if model_filter and row.get("generation_model") != model_filter:
@@ -150,8 +178,17 @@ def choose_target_episode(episodes: list[dict[str, Any]]) -> dict[str, Any] | No
     return min(same_day, key=lambda row: _int(row.get("first_seen_epoch")))
 
 
-def build_scope_definitions(events: list[dict[str, Any]], episodes: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build analysis windows around the latest free-limit episode."""
+def build_scope_definitions(
+    events: list[dict[str, Any]],
+    episodes: list[dict[str, Any]],
+    reference_epoch: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build current-day and limit-anchored analysis windows.
+
+    Current-day scopes are anchored to the host's present local date. Limit
+    scopes intentionally remain anchored to the most recent day that had a
+    free-limit episode; when no limit happens today those are different dates.
+    """
     target = choose_target_episode(episodes)
     if target:
         limit_epoch = _int(target["first_seen_epoch"])
@@ -160,6 +197,10 @@ def build_scope_definitions(events: list[dict[str, Any]], episodes: list[dict[st
     else:
         limit_epoch = int(datetime.now().timestamp())
 
+    current_epoch = int(reference_epoch if reference_epoch is not None else datetime.now().timestamp())
+    current_day = epoch_to_local(current_epoch).date()
+    current_day_start = local_day_start_epoch(current_day)
+    current_next_day = local_day_start_epoch(current_day + timedelta(days=1))
     limit_day = epoch_to_local(limit_epoch).date()
     day_start = local_day_start_epoch(limit_day)
     next_day = local_day_start_epoch(limit_day + timedelta(days=1))
@@ -170,48 +211,78 @@ def build_scope_definitions(events: list[dict[str, Any]], episodes: list[dict[st
 
     base = [
         (
-            "today_through_limit_all",
-            "当天截至首次限额（全部模型）",
+            "current_day_all",
+            "今天（自然日，全部模型）",
             None,
+            current_day_start,
+            current_next_day,
+        ),
+        (
+            "current_day_free",
+            "今天（自然日，免费 SWE 系列）",
+            "billing:free",
+            current_day_start,
+            current_next_day,
+        ),
+        (
+            "current_day_paid",
+            "今天（自然日，付费 Claude 系列）",
+            "billing:paid",
+            current_day_start,
+            current_next_day,
+        ),
+        (
+            "current_day_swe_2_1_max",
+            "今天（自然日，swe-2-1-max）",
+            "swe-2-1-max",
+            current_day_start,
+            current_next_day,
+        ),
+        (
+            "today_through_limit_all",
+            "限额日截至首次免费限额（全部免费模型）",
+            "billing:free",
             day_start,
             limit_end,
         ),
         (
             "today_through_limit_swe_2_1_max",
-            "当天截至首次限额（swe-2-1-max）",
+            "限额日截至首次免费限额（swe-2-1-max）",
             "swe-2-1-max",
             day_start,
             limit_end,
         ),
         (
             "trailing_24h_to_limit_all",
-            "首次限额前最近 24 小时（全部模型）",
-            None,
+            "首次免费限额前最近 24 小时（全部免费模型）",
+            "billing:free",
             trailing_start,
             limit_end,
         ),
         (
             "trailing_24h_to_limit_swe_2_1_max",
-            "首次限额前最近 24 小时（swe-2-1-max）",
+            "首次免费限额前最近 24 小时（swe-2-1-max）",
             "swe-2-1-max",
             trailing_start,
             limit_end,
         ),
         (
             "today_full_all",
-            "当天全量已导入（全部模型）",
-            None,
+            "限额日全量已导入（全部免费模型）",
+            "billing:free",
             day_start,
             next_day,
         ),
         (
             "today_full_swe_2_1_max",
-            "当天全量已导入（swe-2-1-max）",
+            "限额日全量已导入（swe-2-1-max）",
             "swe-2-1-max",
             day_start,
             next_day,
         ),
         ("all_history_all", "全部已导入历史（全部模型）", None, None, None),
+        ("all_history_free", "全部已导入历史（免费 SWE 系列）", "billing:free", None, None),
+        ("all_history_paid", "全部已导入历史（付费 Claude 系列）", "billing:paid", None, None),
         (
             "all_history_swe_2_1_max",
             "全部已导入历史（swe-2-1-max）",
@@ -233,10 +304,23 @@ def build_scope_definitions(events: list[dict[str, Any]], episodes: list[dict[st
         for scope, label, model_filter, start, end in base
     ]
 
-    context: dict[str, Any] = {"target_episode": target, "limit_epoch": limit_epoch}
+    context: dict[str, Any] = {
+        "target_episode": target,
+        "limit_epoch": limit_epoch,
+        "current_day": current_day.isoformat(),
+        "current_day_start_epoch": current_day_start,
+        "current_day_end_epoch": current_next_day,
+    }
     if target:
         session_ids = set((target.get("session_ids") or "").split(","))
-        before = [row for row in events if _int(row.get("finished_at_epoch")) <= limit_epoch]
+        target_account = target.get("account_key") or None
+        before = [
+            row
+            for row in events
+            if _int(row.get("finished_at_epoch")) <= limit_epoch
+            and billing_category(row.get("generation_model")) == "free"
+            and (target_account is None or (row.get("account_key") or "unknown-account") == target_account)
+        ]
         same_session = [row for row in before if row.get("session_id") in session_ids]
         context["last_success_same_session"] = max(
             same_session, key=lambda row: _int(row.get("finished_at_epoch")), default=None
@@ -315,15 +399,88 @@ def summarize_projects(events: list[dict[str, Any]], scopes: list[dict[str, Any]
 
 
 def summarize_sessions(events: list[dict[str, Any]], scopes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def extra(session_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    def extra(composite: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        first = items[0]
         return {
-            "session_id": session_id,
-            "project_name": items[0].get("project_name") or "(unknown)",
-            "working_directory": items[0].get("working_directory") or "",
+            "session_id": first.get("session_id") or "(unknown)",
+            "device_id": first.get("device_id") or "unknown-device",
+            "account_key": first.get("account_key") or "unknown-account",
+            "project_name": first.get("project_name") or "(unknown)",
+            "working_directory": first.get("working_directory") or "",
             "models": ",".join(sorted({str(row.get("generation_model") or "(missing)") for row in items})),
         }
 
-    return summarize_grouped(events, scopes, lambda row: row.get("session_id") or "(unknown)", extra)
+    return summarize_grouped(
+        events,
+        scopes,
+        lambda row: f"{row.get('device_id') or 'unknown-device'}|{row.get('session_id') or '(unknown)'}",
+        extra,
+    )
+
+
+def summarize_devices(
+    events: list[dict[str, Any]],
+    scopes: list[dict[str, Any]],
+    device_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    labels = {row.get("device_id"): row for row in device_rows}
+
+    def extra(device_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        meta = labels.get(device_id, {})
+        return {
+            "device_id": device_id,
+            "device_label": meta.get("device_label") or device_id,
+            "hostname": meta.get("hostname"),
+        }
+
+    return summarize_grouped(events, scopes, lambda row: row.get("device_id") or "unknown-device", extra)
+
+
+def summarize_accounts(
+    events: list[dict[str, Any]],
+    scopes: list[dict[str, Any]],
+    account_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    labels = {row.get("account_key"): row for row in account_rows}
+
+    def extra(account_key: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        meta = labels.get(account_key, {})
+        return {
+            "account_key": account_key,
+            "account_label": meta.get("account_label") or account_key,
+            "user_id": meta.get("user_id"),
+            "org_id": meta.get("org_id"),
+        }
+
+    return summarize_grouped(events, scopes, lambda row: row.get("account_key") or "unknown-account", extra)
+
+
+def summarize_device_accounts(
+    events: list[dict[str, Any]],
+    scopes: list[dict[str, Any]],
+    device_rows: list[dict[str, Any]],
+    account_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    devices = {row.get("device_id"): row for row in device_rows}
+    accounts = {row.get("account_key"): row for row in account_rows}
+
+    def extra(composite: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        first = items[0]
+        device_id = first.get("device_id") or "unknown-device"
+        account_key = first.get("account_key") or "unknown-account"
+        return {
+            "device_id": device_id,
+            "device_label": devices.get(device_id, {}).get("device_label") or device_id,
+            "account_key": account_key,
+            "account_label": accounts.get(account_key, {}).get("account_label") or account_key,
+        }
+
+    return summarize_grouped(
+        events,
+        scopes,
+        lambda row: f"{row.get('device_id') or 'unknown-device'}|{row.get('account_key') or 'unknown-account'}",
+        extra,
+    )
 
 
 def summarize_models(events: list[dict[str, Any]], scopes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -570,10 +727,17 @@ def build_rate_limit_recovery(
     next hit approximate the capacity consumed. It is an observed-equivalent
     rate, not a vendor-published quota recovery rate.
     """
-    ordered = sorted(episodes, key=lambda row: _int(row.get("first_seen_epoch")))
+    by_account: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for episode in episodes:
+        by_account[episode.get("account_key") or "unknown-account"].append(episode)
+    pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for account_key, account_episodes in sorted(by_account.items()):
+        ordered = sorted(account_episodes, key=lambda row: _int(row.get("first_seen_epoch")))
+        for index, first in enumerate(ordered[:-1]):
+            pairs.append((account_key, first, ordered[index + 1]))
+
     output: list[dict[str, Any]] = []
-    for index, first in enumerate(ordered[:-1]):
-        second = ordered[index + 1]
+    for account_key, first, second in pairs:
         first_hit = _int(first.get("first_seen_epoch"))
         second_hit = _int(second.get("first_seen_epoch"))
         reset_epoch = first.get("reset_at_epoch")
@@ -585,10 +749,10 @@ def build_rate_limit_recovery(
             else None
         )
         pair_key = f"{first.get('episode_id')}->{second.get('episode_id')}"
-        for model_scope, model_filter in (("all", None), ("swe-2-1-max", "swe-2-1-max")):
-            hit_events = filter_events(events, first_hit, second_hit, model_filter)
+        for model_scope, model_filter in (("free_models", "billing:free"), ("swe-2-1-max", "swe-2-1-max")):
+            hit_events = filter_events(events, first_hit, second_hit, model_filter, account_key=account_key)
             window_events = (
-                filter_events(events, reset_epoch, second_hit, model_filter)
+                filter_events(events, reset_epoch, second_hit, model_filter, account_key=account_key)
                 if reset_epoch is not None
                 else []
             )
@@ -603,8 +767,9 @@ def build_rate_limit_recovery(
 
             output.append(
                 {
-                    "pair_model_key": f"{pair_key}|{model_scope}",
+                    "pair_model_key": f"{account_key}|{pair_key}|{model_scope}",
                     "pair_key": pair_key,
+                    "account_key": account_key,
                     "model_scope": model_scope,
                     "first_episode_id": first.get("episode_id"),
                     "second_episode_id": second.get("episode_id"),
@@ -633,9 +798,9 @@ def build_rate_limit_recovery(
     # Sliding smoothing: aggregate up to the current and previous two recovery
     # pairs. Longer windows naturally receive more weight because token totals
     # and hours are summed before dividing, reducing noise from very short windows.
-    by_scope: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_scope: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in output:
-        by_scope[row["model_scope"]].append(row)
+        by_scope[(row.get("account_key") or "unknown-account", row["model_scope"])].append(row)
     for rows in by_scope.values():
         rows.sort(key=lambda row: _int(row.get("second_hit_epoch")))
         for index, row in enumerate(rows):
@@ -654,18 +819,23 @@ def build_rate_limit_recovery(
 
 
 def build_rate_limit_windows(events: list[dict[str, Any]], episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Measure rolling-24h and natural-calendar-day usage at each limit hit."""
+    """Measure free-model usage at each free-rate-limit hit.
+
+    Paid Claude usage is intentionally excluded because paid usage quota and
+    free model rate limits are independent limit systems.
+    """
     output=[]
     for ep in sorted(episodes, key=lambda row:_int(row.get('first_seen_epoch'))):
         hit=_int(ep.get('first_seen_epoch'))
-        rolling=aggregate_events(filter_events(events,hit-86400,hit+1))
+        account_key=ep.get('account_key') or 'unknown-account'
+        rolling=aggregate_events(filter_events(events,hit-86400,hit+1,"billing:free",account_key=account_key))
         day=epoch_to_local(hit).date()
         day_start=local_day_start_epoch(day)
-        calendar=aggregate_events(filter_events(events,day_start,hit+1))
+        calendar=aggregate_events(filter_events(events,day_start,hit+1,"billing:free",account_key=account_key))
         reset_epoch=ep.get('reset_at_epoch')
         reset_minute=epoch_to_local(_int(reset_epoch)).minute if reset_epoch else None
         row={
-            'episode_id':ep.get('episode_id'),'hit_utc':ep.get('first_seen_utc'),
+            'episode_id':ep.get('episode_id'),'account_key':account_key,'hit_utc':ep.get('first_seen_utc'),
             'hit_epoch':hit,'hit_local':ep.get('first_seen_local'),
             'reset_minute_of_hour':reset_minute,
         }
@@ -683,10 +853,66 @@ def build_rate_limit_windows(events: list[dict[str, Any]], episodes: list[dict[s
     return output
 
 
-def analyze_database(conn: sqlite3.Connection) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+def build_usage_quota_windows(events: list[dict[str, Any]], episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Measure paid-model usage around each paid usage-quota hit.
+
+    The local logs do not expose official quota reset boundaries. Rolling and
+    local-calendar windows are therefore evidence/comparison windows, not a
+    claim about the server's exact daily or weekly quota boundary.
+    """
+    output: list[dict[str, Any]] = []
+    metric_fields = (
+        "generations",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "context_input_tokens",
+        "total_tokens",
+        "cache_creation_reported_generations",
+    )
+    for ep in sorted(episodes, key=lambda row: _int(row.get("first_seen_epoch"))):
+        hit = _int(ep.get("first_seen_epoch"))
+        hit_day = epoch_to_local(hit).date()
+        day_start = local_day_start_epoch(hit_day)
+        week_start_day = week_start(hit_day)
+        week_start_epoch = local_day_start_epoch(week_start_day)
+        specs = [
+            ("rolling_24h", hit - 24 * 3600, hit + 1),
+            ("rolling_7d", hit - 7 * 24 * 3600, hit + 1),
+            ("calendar_day", day_start, hit + 1),
+            ("calendar_week", week_start_epoch, hit + 1),
+        ]
+        account_key = ep.get("account_key") or "unknown-account"
+        for window_type, start, end in specs:
+            metrics = aggregate_events(filter_events(events, start, end, "billing:paid", account_key=account_key))
+            row = {
+                "row_key": f"{ep.get('episode_id')}|{window_type}",
+                "episode_id": ep.get("episode_id"),
+                "account_key": account_key,
+                "quota_period": ep.get("quota_period") or "unknown",
+                "hit_utc": ep.get("first_seen_utc"),
+                "hit_epoch": hit,
+                "hit_local": ep.get("first_seen_local"),
+                "window_type": window_type,
+                "window_start_epoch": start,
+                "window_end_epoch": end,
+                "window_start_local": format_local_from_epoch(start),
+                "window_end_local": format_local_from_epoch(end),
+            }
+            for field in metric_fields:
+                row[field] = metrics.get(field, 0)
+            output.append(row)
+    return output
+
+
+def analyze_database(conn: sqlite3.Connection, reference_epoch: int | None = None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     events = db_rows(conn, "SELECT * FROM usage_events ORDER BY finished_at_epoch, request_id")
     episodes = db_rows(conn, "SELECT * FROM rate_limit_episodes ORDER BY first_seen_epoch")
-    scopes, context = build_scope_definitions(events, episodes)
+    usage_quota_episodes = db_rows(conn, "SELECT * FROM usage_quota_episodes ORDER BY first_seen_epoch")
+    device_rows = db_rows(conn, "SELECT * FROM devices")
+    account_rows = db_rows(conn, "SELECT * FROM accounts")
+    scopes, context = build_scope_definitions(events, episodes, reference_epoch=reference_epoch)
     scope_summaries = summarize_scopes(events, scopes)
 
     daily = build_period_usage(events, "daily")
@@ -697,6 +923,9 @@ def analyze_database(conn: sqlite3.Connection) -> tuple[dict[str, list[dict[str,
         "summary_project": summarize_projects(events, scopes),
         "summary_model": summarize_models(events, scopes),
         "summary_session": summarize_sessions(events, scopes),
+        "summary_device": summarize_devices(events, scopes, device_rows),
+        "summary_account": summarize_accounts(events, scopes, account_rows),
+        "summary_device_account": summarize_device_accounts(events, scopes, device_rows, account_rows),
         "usage_daily": daily,
         "usage_weekly": weekly,
         "usage_monthly": monthly,
@@ -706,6 +935,7 @@ def analyze_database(conn: sqlite3.Connection) -> tuple[dict[str, list[dict[str,
         "period_comparisons": build_period_comparisons(daily, weekly, monthly),
         "rate_limit_recovery": build_rate_limit_recovery(events, episodes),
         "rate_limit_windows": build_rate_limit_windows(events, episodes),
+        "usage_quota_windows": build_usage_quota_windows(events, usage_quota_episodes),
     }
     context["scopes"] = scopes
     return analysis_tables, context

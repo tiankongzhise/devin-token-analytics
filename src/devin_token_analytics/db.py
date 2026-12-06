@@ -6,10 +6,18 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable, Mapping, Any
 
-SCHEMA_VERSION = 4
+from .identity import stable_event_key, resolve_device_identity
+from .timeutil import UTC, iso_utc
+from datetime import datetime
+
+SCHEMA_VERSION = 6
 
 USAGE_EVENT_SCHEMA = [
-    ("request_id", "TEXT PRIMARY KEY"),
+    ("event_key", "TEXT PRIMARY KEY"),
+    ("device_id", "TEXT NOT NULL DEFAULT 'unknown-device'"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
+    ("account_attribution", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("request_id", "TEXT NOT NULL"),
     ("message_id", "TEXT NOT NULL"),
     ("session_id", "TEXT NOT NULL"),
     ("project_name", "TEXT NOT NULL"),
@@ -50,6 +58,9 @@ USAGE_EVENT_SCHEMA = [
 
 RATE_LIMIT_EVENT_SCHEMA = [
     ("event_key", "TEXT PRIMARY KEY"),
+    ("device_id", "TEXT NOT NULL DEFAULT 'unknown-device'"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
+    ("account_attribution", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("timestamp_utc", "TEXT NOT NULL"),
     ("timestamp_epoch", "INTEGER NOT NULL"),
     ("timestamp_local", "TEXT NOT NULL"),
@@ -66,6 +77,8 @@ RATE_LIMIT_EVENT_SCHEMA = [
 
 RATE_LIMIT_EPISODE_SCHEMA = [
     ("episode_id", "TEXT PRIMARY KEY"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
+    ("device_ids", "TEXT"),
     ("first_seen_utc", "TEXT NOT NULL"),
     ("first_seen_epoch", "INTEGER NOT NULL"),
     ("first_seen_local", "TEXT NOT NULL"),
@@ -84,6 +97,7 @@ RATE_LIMIT_EPISODE_SCHEMA = [
 RATE_LIMIT_RECOVERY_SCHEMA = [
     ("pair_model_key", "TEXT PRIMARY KEY"),
     ("pair_key", "TEXT NOT NULL"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
     ("model_scope", "TEXT NOT NULL"),
     ("first_episode_id", "TEXT NOT NULL"),
     ("second_episode_id", "TEXT NOT NULL"),
@@ -129,6 +143,7 @@ RATE_LIMIT_RECOVERY_SCHEMA = [
 
 RATE_LIMIT_WINDOW_SCHEMA = [
     ("episode_id", "TEXT PRIMARY KEY"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
     ("hit_utc", "TEXT NOT NULL"),
     ("hit_epoch", "INTEGER NOT NULL"),
     ("hit_local", "TEXT NOT NULL"),
@@ -149,9 +164,67 @@ RATE_LIMIT_WINDOW_SCHEMA = [
     ("reset_minute_of_hour", "INTEGER"),
 ]
 
+USAGE_QUOTA_EVENT_SCHEMA = [
+    ("event_key", "TEXT PRIMARY KEY"),
+    ("device_id", "TEXT NOT NULL DEFAULT 'unknown-device'"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
+    ("account_attribution", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("timestamp_utc", "TEXT NOT NULL"),
+    ("timestamp_epoch", "INTEGER NOT NULL"),
+    ("timestamp_local", "TEXT NOT NULL"),
+    ("level", "TEXT"),
+    ("event_type", "TEXT"),
+    ("quota_period", "TEXT NOT NULL"),
+    ("session_id", "TEXT"),
+    ("message", "TEXT NOT NULL"),
+    ("source_file", "TEXT NOT NULL"),
+    ("line_number", "INTEGER NOT NULL"),
+]
+
+USAGE_QUOTA_EPISODE_SCHEMA = [
+    ("episode_id", "TEXT PRIMARY KEY"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
+    ("device_ids", "TEXT"),
+    ("quota_period", "TEXT NOT NULL"),
+    ("first_seen_utc", "TEXT NOT NULL"),
+    ("first_seen_epoch", "INTEGER NOT NULL"),
+    ("first_seen_local", "TEXT NOT NULL"),
+    ("last_seen_utc", "TEXT NOT NULL"),
+    ("last_seen_epoch", "INTEGER NOT NULL"),
+    ("last_seen_local", "TEXT NOT NULL"),
+    ("event_count", "INTEGER NOT NULL"),
+    ("session_ids", "TEXT"),
+    ("source_files", "TEXT"),
+    ("message", "TEXT NOT NULL"),
+]
+
+USAGE_QUOTA_WINDOW_SCHEMA = [
+    ("row_key", "TEXT PRIMARY KEY"),
+    ("episode_id", "TEXT NOT NULL"),
+    ("account_key", "TEXT NOT NULL DEFAULT 'unknown-account'"),
+    ("quota_period", "TEXT NOT NULL"),
+    ("hit_utc", "TEXT NOT NULL"),
+    ("hit_epoch", "INTEGER NOT NULL"),
+    ("hit_local", "TEXT NOT NULL"),
+    ("window_type", "TEXT NOT NULL"),
+    ("window_start_epoch", "INTEGER NOT NULL"),
+    ("window_end_epoch", "INTEGER NOT NULL"),
+    ("window_start_local", "TEXT NOT NULL"),
+    ("window_end_local", "TEXT NOT NULL"),
+    ("generations", "INTEGER NOT NULL DEFAULT 0"),
+    ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("context_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_creation_reported_generations", "INTEGER NOT NULL DEFAULT 0"),
+]
+
 IMPORT_RUN_SCHEMA = [
     ("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
     ("imported_at_utc", "TEXT NOT NULL"),
+    ("device_id", "TEXT NOT NULL DEFAULT 'unknown-device'"),
     ("source_db_path", "TEXT NOT NULL"),
     ("source_db_size", "INTEGER"),
     ("source_db_mtime_epoch", "INTEGER"),
@@ -160,6 +233,7 @@ IMPORT_RUN_SCHEMA = [
     ("unique_generations", "INTEGER NOT NULL"),
     ("duplicate_rows_removed", "INTEGER NOT NULL"),
     ("rate_limit_rows", "INTEGER NOT NULL"),
+    ("usage_quota_rows", "INTEGER NOT NULL DEFAULT 0"),
     ("usage_conflicts", "INTEGER NOT NULL"),
     ("min_finished_at_utc", "TEXT"),
     ("max_finished_at_utc", "TEXT"),
@@ -170,6 +244,8 @@ METRIC_SCHEMA = [
     ("generations", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "INTEGER NOT NULL DEFAULT 0"),
     ("projects", "INTEGER NOT NULL DEFAULT 0"),
+    ("devices", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "INTEGER NOT NULL DEFAULT 0"),
     ("input_reported_generations", "INTEGER NOT NULL DEFAULT 0"),
     ("output_reported_generations", "INTEGER NOT NULL DEFAULT 0"),
     ("cache_read_reported_generations", "INTEGER NOT NULL DEFAULT 0"),
@@ -225,10 +301,68 @@ SUMMARY_MODEL_SCHEMA = [
 SUMMARY_SESSION_SCHEMA = [
     ("scope", "TEXT NOT NULL"),
     ("session_id", "TEXT NOT NULL"),
+    ("device_id", "TEXT"),
+    ("account_key", "TEXT"),
     ("project_name", "TEXT NOT NULL"),
     ("working_directory", "TEXT NOT NULL"),
     ("models", "TEXT"),
 ] + METRIC_SCHEMA
+
+SUMMARY_DEVICE_SCHEMA = [
+    ("scope", "TEXT NOT NULL"),
+    ("device_id", "TEXT NOT NULL"),
+    ("device_label", "TEXT NOT NULL"),
+    ("hostname", "TEXT"),
+] + METRIC_SCHEMA
+
+SUMMARY_ACCOUNT_SCHEMA = [
+    ("scope", "TEXT NOT NULL"),
+    ("account_key", "TEXT NOT NULL"),
+    ("account_label", "TEXT NOT NULL"),
+    ("user_id", "TEXT"),
+    ("org_id", "TEXT"),
+] + METRIC_SCHEMA
+
+SUMMARY_DEVICE_ACCOUNT_SCHEMA = [
+    ("scope", "TEXT NOT NULL"),
+    ("device_id", "TEXT NOT NULL"),
+    ("device_label", "TEXT NOT NULL"),
+    ("account_key", "TEXT NOT NULL"),
+    ("account_label", "TEXT NOT NULL"),
+] + METRIC_SCHEMA
+
+DEVICE_SCHEMA = [
+    ("device_id", "TEXT PRIMARY KEY"),
+    ("device_label", "TEXT NOT NULL"),
+    ("hostname", "TEXT"),
+    ("first_seen_at_utc", "TEXT"),
+    ("last_seen_at_utc", "TEXT"),
+]
+
+ACCOUNT_SCHEMA = [
+    ("account_key", "TEXT PRIMARY KEY"),
+    ("user_id", "TEXT"),
+    ("team_account_id", "TEXT"),
+    ("org_id", "TEXT"),
+    ("account_label", "TEXT NOT NULL"),
+    ("first_seen_at_utc", "TEXT"),
+    ("last_seen_at_utc", "TEXT"),
+]
+
+SYNC_OUTBOX_SCHEMA = [
+    ("outbox_key", "TEXT PRIMARY KEY"),
+    ("table_name", "TEXT NOT NULL"),
+    ("row_key", "TEXT NOT NULL"),
+    ("operation", "TEXT NOT NULL DEFAULT 'upsert'"),
+    ("enqueued_at_utc", "TEXT NOT NULL"),
+    ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_error", "TEXT"),
+]
+
+SYNC_META_SCHEMA = [
+    ("key", "TEXT PRIMARY KEY"),
+    ("value", "TEXT"),
+]
 
 PERIOD_USAGE_SCHEMA = [
     ("period_key", "TEXT PRIMARY KEY"),
@@ -295,16 +429,26 @@ PERIOD_COMPARISON_SCHEMA = [
 ]
 
 TABLE_SCHEMAS = {
+    "devices": DEVICE_SCHEMA,
+    "accounts": ACCOUNT_SCHEMA,
+    "sync_outbox": SYNC_OUTBOX_SCHEMA,
+    "sync_meta": SYNC_META_SCHEMA,
     "usage_events": USAGE_EVENT_SCHEMA,
     "rate_limit_events": RATE_LIMIT_EVENT_SCHEMA,
     "rate_limit_episodes": RATE_LIMIT_EPISODE_SCHEMA,
     "rate_limit_recovery": RATE_LIMIT_RECOVERY_SCHEMA,
     "rate_limit_windows": RATE_LIMIT_WINDOW_SCHEMA,
+    "usage_quota_events": USAGE_QUOTA_EVENT_SCHEMA,
+    "usage_quota_episodes": USAGE_QUOTA_EPISODE_SCHEMA,
+    "usage_quota_windows": USAGE_QUOTA_WINDOW_SCHEMA,
     "import_runs": IMPORT_RUN_SCHEMA,
     "summary_scopes": SUMMARY_SCOPE_SCHEMA,
     "summary_project": SUMMARY_PROJECT_SCHEMA,
     "summary_model": SUMMARY_MODEL_SCHEMA,
     "summary_session": SUMMARY_SESSION_SCHEMA,
+    "summary_device": SUMMARY_DEVICE_SCHEMA,
+    "summary_account": SUMMARY_ACCOUNT_SCHEMA,
+    "summary_device_account": SUMMARY_DEVICE_ACCOUNT_SCHEMA,
     "usage_daily": PERIOD_USAGE_SCHEMA,
     "usage_weekly": PERIOD_USAGE_SCHEMA,
     "usage_monthly": PERIOD_USAGE_SCHEMA,
@@ -314,12 +458,24 @@ TABLE_SCHEMAS = {
     "period_comparisons": PERIOD_COMPARISON_SCHEMA,
 }
 
-CORE_TABLES = ["usage_events", "rate_limit_events", "rate_limit_episodes"]
+FACT_TABLES = ["usage_events", "rate_limit_events", "usage_quota_events"]
+EPISODE_TABLES = ["rate_limit_episodes", "usage_quota_episodes"]
+CORE_TABLES = FACT_TABLES + EPISODE_TABLES
+SYNCABLE_TABLES = {
+    "devices": "device_id",
+    "accounts": "account_key",
+    "usage_events": "event_key",
+    "rate_limit_events": "event_key",
+    "usage_quota_events": "event_key",
+}
 ANALYSIS_TABLES = [
     "summary_scopes",
     "summary_project",
     "summary_model",
     "summary_session",
+    "summary_device",
+    "summary_account",
+    "summary_device_account",
     "usage_daily",
     "usage_weekly",
     "usage_monthly",
@@ -329,6 +485,7 @@ ANALYSIS_TABLES = [
     "period_comparisons",
     "rate_limit_recovery",
     "rate_limit_windows",
+    "usage_quota_windows",
 ]
 
 
@@ -343,7 +500,72 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    return [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+
+
+def _create_table(conn: sqlite3.Connection, table: str) -> None:
+    schema = TABLE_SCHEMAS[table]
+    cols = ", ".join(f'"{name}" {sql_type}' for name, sql_type in schema)
+    conn.execute(f'CREATE TABLE IF NOT EXISTS "{table}" ({cols})')
+
+
+def _migration_device_id() -> str:
+    return resolve_device_identity().device_id
+
+
+def _migrate_usage_events_table(conn: sqlite3.Connection, device_id: str) -> None:
+    columns = _table_columns(conn, "usage_events")
+    if not columns or "event_key" in columns:
+        return
+
+    conn.execute('ALTER TABLE "usage_events" RENAME TO "usage_events_legacy_v5"')
+    _create_table(conn, "usage_events")
+    new_columns = [name for name, _ in USAGE_EVENT_SCHEMA]
+    placeholders = ", ".join("?" for _ in new_columns)
+    names = ", ".join(f'"{name}"' for name in new_columns)
+    insert_sql = f'INSERT OR REPLACE INTO "usage_events" ({names}) VALUES ({placeholders})'
+    legacy_rows = [dict(row) for row in conn.execute('SELECT * FROM "usage_events_legacy_v5"')]
+    values = []
+    for old in legacy_rows:
+        row_device = str(old.get("device_id") or device_id)
+        request_id = str(old.get("request_id") or "")
+        row = dict(old)
+        row["event_key"] = stable_event_key("usage", row_device, request_id)
+        row["device_id"] = row_device
+        row["account_key"] = old.get("account_key") or "unknown-account"
+        row["account_attribution"] = old.get("account_attribution") or "legacy-unknown"
+        values.append(tuple(row.get(column) for column in new_columns))
+    conn.executemany(insert_sql, values)
+    conn.execute('DROP TABLE "usage_events_legacy_v5"')
+
+
+def _migrate_log_event_table(conn: sqlite3.Connection, table: str, kind: str, device_id: str) -> None:
+    columns = _table_columns(conn, table)
+    if not columns or "device_id" in columns:
+        return
+    conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "device_id" TEXT NOT NULL DEFAULT \'unknown-device\'')
+    conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "account_key" TEXT NOT NULL DEFAULT \'unknown-account\'')
+    conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "account_attribution" TEXT NOT NULL DEFAULT \'legacy-unknown\'')
+    conn.execute(f'UPDATE "{table}" SET device_id=? WHERE device_id=?', (device_id, "unknown-device"))
+    key_rows = conn.execute(f'SELECT event_key, device_id FROM "{table}"').fetchall()
+    for row in key_rows:
+        conn.execute(
+            f'UPDATE "{table}" SET event_key=? WHERE event_key=?',
+            (stable_event_key(kind, row[1], row[0]), row[0]),
+        )
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    device_id = _migration_device_id()
+    with conn:
+        _migrate_usage_events_table(conn, device_id)
+        _migrate_log_event_table(conn, "rate_limit_events", "rate-limit", device_id)
+        _migrate_log_event_table(conn, "usage_quota_events", "usage-quota", device_id)
+
+
 def initialize_schema(conn: sqlite3.Connection) -> None:
+    _migrate_schema(conn)
     for table, schema in TABLE_SCHEMAS.items():
         cols = ", ".join(f'"{name}" {sql_type}' for name, sql_type in schema)
         conn.execute(f'CREATE TABLE IF NOT EXISTS "{table}" ({cols})')
@@ -359,7 +581,14 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_events_model ON usage_events(generation_model, finished_at_epoch)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_events_session ON usage_events(session_id, finished_at_epoch)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_events_date ON usage_events(event_date_local)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_events_device ON usage_events(device_id, finished_at_epoch)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_events_account ON usage_events(account_key, finished_at_epoch)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_events_device_request ON usage_events(device_id, request_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_account ON rate_limit_events(account_key, timestamp_epoch)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_quota_account ON usage_quota_events(account_key, timestamp_epoch)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_timestamp ON rate_limit_events(timestamp_epoch)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_quota_timestamp ON usage_quota_events(timestamp_epoch)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_quota_window_hit ON usage_quota_windows(hit_epoch)")
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -392,20 +621,139 @@ def insert_or_ignore_rows(conn: sqlite3.Connection, table: str, rows: Iterable[M
     return conn.total_changes - before
 
 
+def insert_missing_rows(
+    conn: sqlite3.Connection,
+    table: str,
+    rows: Iterable[Mapping[str, Any]],
+    key_column: str,
+) -> list[dict[str, Any]]:
+    """Insert rows whose immutable key is absent and return the inserted rows."""
+    materialized = [dict(row) for row in rows]
+    if not materialized:
+        return []
+    existing = {
+        str(row[0])
+        for row in conn.execute(f'SELECT "{key_column}" FROM "{table}"')
+    }
+    missing = [row for row in materialized if str(row.get(key_column) or "") not in existing]
+    insert_rows(conn, table, missing)
+    return missing
+
+
+def enqueue_sync_rows(
+    conn: sqlite3.Connection,
+    table: str,
+    rows: Iterable[Mapping[str, Any]],
+    key_column: str | None = None,
+) -> int:
+    """Record locally owned fact rows for idempotent asynchronous PostgreSQL push."""
+    materialized = list(rows)
+    if not materialized or table not in SYNCABLE_TABLES:
+        return 0
+    key_column = key_column or SYNCABLE_TABLES[table]
+    timestamp = iso_utc(datetime.now(UTC))
+    values = []
+    seen: set[str] = set()
+    for row in materialized:
+        row_key = str(row.get(key_column) or "")
+        if not row_key or row_key in seen:
+            continue
+        seen.add(row_key)
+        outbox_key = f"{table}|{len(row_key)}|{row_key}"
+        values.append((outbox_key, table, row_key, "upsert", timestamp, 0, None))
+    if not values:
+        return 0
+    conn.executemany(
+        """
+        INSERT INTO sync_outbox (outbox_key, table_name, row_key, operation, enqueued_at_utc, attempts, last_error)
+        VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(outbox_key) DO UPDATE SET
+          enqueued_at_utc=excluded.enqueued_at_utc,
+          operation=excluded.operation,
+          last_error=NULL
+        """,
+        values,
+    )
+    return len(values)
+
+
+def set_sync_meta(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    conn.execute(
+        'INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?,?)',
+        (key, None if value is None else str(value)),
+    )
+
+
+def get_sync_meta(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    row = conn.execute('SELECT value FROM sync_meta WHERE key=?', (key,)).fetchone()
+    return row[0] if row else default
+
+
+def upsert_dimension_rows(
+    conn: sqlite3.Connection,
+    device_row: Mapping[str, Any],
+    account_rows: Iterable[Mapping[str, Any]],
+    enqueue: bool = True,
+) -> None:
+    """Merge device/account metadata while preserving first-seen timestamps."""
+    device = dict(device_row)
+    existing = conn.execute('SELECT first_seen_at_utc FROM devices WHERE device_id=?', (device.get("device_id"),)).fetchone()
+    if existing and existing[0] and device.get("first_seen_at_utc") and str(existing[0]) < str(device["first_seen_at_utc"]):
+        device["first_seen_at_utc"] = existing[0]
+    insert_rows(conn, "devices", [device])
+
+    merged_accounts = []
+    for original in account_rows:
+        account = dict(original)
+        existing = conn.execute('SELECT first_seen_at_utc FROM accounts WHERE account_key=?', (account.get("account_key"),)).fetchone()
+        if existing and existing[0] and account.get("first_seen_at_utc") and str(existing[0]) < str(account["first_seen_at_utc"]):
+            account["first_seen_at_utc"] = existing[0]
+        merged_accounts.append(account)
+    insert_rows(conn, "accounts", merged_accounts)
+    if enqueue:
+        enqueue_sync_rows(conn, "devices", [device])
+        enqueue_sync_rows(conn, "accounts", merged_accounts)
+
+
 def replace_import_data(
     conn: sqlite3.Connection,
     usage_rows: list[Mapping[str, Any]],
     rate_limit_rows: list[Mapping[str, Any]],
     episode_rows: list[Mapping[str, Any]],
     import_run: Mapping[str, Any],
+    usage_quota_rows: list[Mapping[str, Any]] | None = None,
+    usage_quota_episode_rows: list[Mapping[str, Any]] | None = None,
+    local_device_id: str | None = None,
 ) -> None:
+    """Replace only the local device's facts and rebuild derived episodes.
+
+    Rows pulled from other devices share the same SQLite tables but are owned by
+    their immutable device-scoped event keys. A full local re-import must not
+    delete those replicated rows.
+    """
+    usage_rows = list(usage_rows)
+    rate_limit_rows = list(rate_limit_rows)
+    usage_quota_rows = list(usage_quota_rows or [])
+    device_id = local_device_id or next(
+        (str(row.get("device_id")) for row in [*usage_rows, *rate_limit_rows, *usage_quota_rows] if row.get("device_id")),
+        "unknown-device",
+    )
+    run = dict(import_run)
+    run.setdefault("device_id", device_id)
     with conn:
-        for table in CORE_TABLES:
+        for table in FACT_TABLES:
+            conn.execute(f'DELETE FROM "{table}" WHERE device_id=?', (device_id,))
+        for table in EPISODE_TABLES:
             conn.execute(f'DELETE FROM "{table}"')
         insert_rows(conn, "usage_events", usage_rows)
         insert_rows(conn, "rate_limit_events", rate_limit_rows)
+        insert_rows(conn, "usage_quota_events", usage_quota_rows)
         insert_rows(conn, "rate_limit_episodes", episode_rows)
-        insert_rows(conn, "import_runs", [import_run])
+        insert_rows(conn, "usage_quota_episodes", usage_quota_episode_rows or [])
+        insert_rows(conn, "import_runs", [run])
+        enqueue_sync_rows(conn, "usage_events", usage_rows)
+        enqueue_sync_rows(conn, "rate_limit_events", rate_limit_rows)
+        enqueue_sync_rows(conn, "usage_quota_events", usage_quota_rows)
 
 
 def replace_analysis_data(conn: sqlite3.Connection, analysis_tables: Mapping[str, list[Mapping[str, Any]]]) -> None:
