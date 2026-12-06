@@ -31,7 +31,7 @@
 6. PostgreSQL 建库、建角色、授权 SQL 只能操作本项目数据库/schema/角色，必须使用正向授权，不得批量撤销权限或触碰其他数据库；这些 SQL 只由管理员手动执行，项目代码不得自动执行。
 7. PostgreSQL 日常同步账号按最小权限运行；默认同步不得执行 DDL，只有用户显式使用 `--pg-manage-schema` 并配置管理员/迁移账号时才允许 additive migration。
 8. 数据库密码只允许存 Windows 凭据管理器，不得回显、不得写入仓库/文档/用户级配置文件/命令行参数；配置与文档只记录凭据标识（target 名），应用连接时经 `pg_password_credential` 在内存注入。当前部署由 pgacl-preset 服务 provisioning，凭据标识为 `devin-token-analytics/pgsql/devin_token_analytics/{admin,app,readonly}`，schema 固定为 `public`。
-9. GitHub HTTPS 认证统一使用 Windows 凭据管理器中的 `github-tk`（满权限 token）：git push/pull 经 `scripts/git_credential_wincred.py` 凭据助手读取，REST API 调用在内存中读取使用；token 不得回显、不得写入远端 URL、`.git/config`、文档或命令行参数。不要使用 `gh` CLI（本机未安装且交互授权易出错）。
+9. GitHub HTTPS 认证统一使用 Windows 凭据管理器中的 `github-tk`（满权限 token）：git push/pull 经 `scripts/git_credential_wincred.py` 凭据助手读取，REST API 调用在内存中读取使用；token 不得回显、不得写入远端 URL、`.git/config`、文档或命令行参数。不要使用 `gh` CLI（本机未安装且交互授权易出错）。git 不走 Windows 系统代理：本机网络访问 github.com 需要显式 `HTTPS_PROXY=http://127.0.0.1:10808`（逐命令环境变量，不写 git config）；Python urllib/curl 自动用系统代理无需配置。远端仓库：`https://github.com/tiankongzhise/devin-token-analytics`（公开）。
 
 ## 常用命令（仓库根目录）
 

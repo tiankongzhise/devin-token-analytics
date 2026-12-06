@@ -86,3 +86,11 @@ uv run python -m compileall -q src scripts tests
 - `uv run devin-tokens sync`（用户级配置 app 凭据标识，`pg_schema=public`）：最小权限运行时账号 readiness 检查通过，反复运行直至 outbox backlog 清零（pending=0）
 - 实测权限矩阵：admin 全权限+schema CREATE；app 复制表 SELECT/INSERT/UPDATE、无 DELETE、sequence USAGE 有、无 schema CREATE；readonly 仅 SELECT——与最小权限设计一致
 - 注意：pgacl-preset contract 只承诺 custom 账号对 admin 之后新建表的 default privileges，sequence USAGE 实测有效但未在 contract 显式承诺；重新 provisioning 后必须重新验证
+
+已在 2026-12-06 完成公开发版（v0.1.0）：
+
+- git 历史经 filter-repo 清除 `data/devin_tokens.sqlite` 与 `reports/devin_token_report.md`（本地 `../devin-token-analytics-pre-filter-backup.bundle` 留有重写前备份，确认无误后可删）；远端 tree 复核 0 敏感文件
+- 隐私门禁测试 `test_no_privacy_data_or_secrets_tracked_in_git` 机器强制（数据文件/带密码 DSN/provisioning token 形态扫描）
+- PyInstaller 单文件二进制（`devin-tokens.spec`，约 13.9MB）实测：`all` 全流程含真实 pg 同步、`serve` 打包资产字节级一致、确认头停机正常；frozen 模式数据产物落在 exe 旁（便携模式）
+- GitHub 认证走 Windows 凭据 `github-tk` + 仓库本地凭据助手；git 需显式 `HTTPS_PROXY` 环境变量；release v0.1.0 已上传 exe 资产
+- `uv run python -m unittest discover -s tests`（34 tests OK）、`uv run python -m compileall -q src scripts tests`
