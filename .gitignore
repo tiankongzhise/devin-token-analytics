@@ -14,8 +14,23 @@ data/raw/
 *.db-shm
 *.db-wal
 
+# Local WebUI service runtime state.
+data/webui-bootstrap.log
+data/webui-service.json
+data/webui-service.json.tmp
+data/webui-service.log
+
 # OS/editor noise
 .DS_Store
 Thumbs.db
+*.sqlite-shm
+*.sqlite-wal
+
+# Privacy-sensitive local data products and runtime artifacts must never be committed:
+# replicated analytics SQLite, generated reports, raw snapshots and service state.
+data/
+reports/
+*.db
+*.sqlite
 *.sqlite-shm
 *.sqlite-wal
