@@ -1,5 +1,16 @@
 # AGENTS.md
 
+> ⚠️ **AI 署名约定**（AI Signature Policy）：2026-12-06 首次 push 前扫描全部历史，未检出 AI 署名。
+> 记录于 2026-12-06，触发场景：首次 push 至公开 GitHub 仓库，检出 0 条署名。
+> 约定：每次单独询问。
+> 修改约定请直接编辑本行。
+
+> ⚠️ **贡献者身份约定**（Author Identity Policy）：2026-12-06 首次 push 前扫描全部历史，未检出名单外作者。
+> 记录于 2026-12-06，触发场景：首次 push 至公开 GitHub 仓库，检出 0 个名单外作者。
+> 约定：每次单独询问。
+> 允许身份：notebook <tiankongzhise@163.com>
+> 修改约定请直接编辑本行。
+
 ## 项目状态
 
 | 项 | 状态 |
@@ -20,6 +31,7 @@
 6. PostgreSQL 建库、建角色、授权 SQL 只能操作本项目数据库/schema/角色，必须使用正向授权，不得批量撤销权限或触碰其他数据库；这些 SQL 只由管理员手动执行，项目代码不得自动执行。
 7. PostgreSQL 日常同步账号按最小权限运行；默认同步不得执行 DDL，只有用户显式使用 `--pg-manage-schema` 并配置管理员/迁移账号时才允许 additive migration。
 8. 数据库密码只允许存 Windows 凭据管理器，不得回显、不得写入仓库/文档/用户级配置文件/命令行参数；配置与文档只记录凭据标识（target 名），应用连接时经 `pg_password_credential` 在内存注入。当前部署由 pgacl-preset 服务 provisioning，凭据标识为 `devin-token-analytics/pgsql/devin_token_analytics/{admin,app,readonly}`，schema 固定为 `public`。
+9. GitHub HTTPS 认证统一使用 Windows 凭据管理器中的 `github-tk`（满权限 token）：git push/pull 经 `scripts/git_credential_wincred.py` 凭据助手读取，REST API 调用在内存中读取使用；token 不得回显、不得写入远端 URL、`.git/config`、文档或命令行参数。不要使用 `gh` CLI（本机未安装且交互授权易出错）。
 
 ## 常用命令（仓库根目录）
 
