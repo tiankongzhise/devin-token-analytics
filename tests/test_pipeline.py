@@ -72,6 +72,8 @@ from devin_token_analytics.extract import (
 )
 from devin_token_analytics.timeutil import local_day_start_epoch, parse_iso_utc
 from devin_token_analytics.periods import reference_specs, shift_months_clamped
+from devin_token_analytics.pricing import build_cost_analysis, cost_for_usage, lookup_rate_card
+from devin_token_analytics.pricing_data import MODEL_RATES, RATE_SOURCES
 from devin_token_analytics.report import write_markdown_report
 from devin_token_analytics.webserver import (
     PORTABLE_BUNDLE_HEADER,
@@ -1407,6 +1409,222 @@ class ReplicationStorageTests(unittest.TestCase):
         self.assertIn("renderDimensions", app_js)
         self.assertIn("device_accounts", app_js)
         self.assertIn("sync_status", app_js)
+
+
+class PricingTests(unittest.TestCase):
+    def usage_row(self, request: str, model: str, day: str, input_tokens: int, output_tokens: int, cache_read: int, cache_creation: int) -> dict:
+        row = {}
+        for name, sql_type in USAGE_EVENT_SCHEMA:
+            if name == "event_key":
+                row[name] = stable_event_key("usage", "device-a", request)
+            elif sql_type.startswith("INTEGER"):
+                row[name] = 0
+            elif sql_type.startswith("REAL"):
+                row[name] = None
+            else:
+                row[name] = ""
+        year, month, dom = (int(part) for part in day.split("-"))
+        row.update({
+            "device_id": "device-a",
+            "account_key": "account-a",
+            "account_attribution": "test",
+            "request_id": request,
+            "message_id": f"m-{request}",
+            "session_id": "s-a",
+            "project_name": "p",
+            "working_directory": "w",
+            "generation_model": model,
+            "finished_at_epoch": local_day_start_epoch(date(year, month, dom)) + 3600,
+            "event_date_local": day,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read,
+            "cache_creation_tokens": cache_creation,
+            "total_tokens": input_tokens + output_tokens + cache_read + cache_creation,
+        })
+        return row
+
+    def test_swe_free_variants_are_pinned_to_discounted_rates(self) -> None:
+        for uid in ("swe-2-1-max", "swe-2-1-high", "swe-2-1-medium", "swe-2-max", "swe-2-high", "swe-2-medium"):
+            card = lookup_rate_card(uid)
+            self.assertIsNotNone(card, uid)
+            self.assertEqual((card.input, card.cache_read, card.output), (0.5, 0.05, 2.5), uid)
+            self.assertEqual(card.source, "swe-promo-pinned", uid)
+
+    def test_swe_lightning_variants_use_official_rates_not_discount(self) -> None:
+        card = lookup_rate_card("swe-2-1-max-lightning")
+        self.assertIsNotNone(card)
+        self.assertEqual((card.input, card.output), (5.0, 25.0))
+        self.assertNotEqual(card.source, "swe-promo-pinned")
+
+    def test_paid_models_use_devin_official_rates_with_short_cache_write(self) -> None:
+        card = lookup_rate_card("claude-opus-5-5-high")
+        self.assertIsNotNone(card)
+        self.assertEqual((card.input, card.cache_read, card.cache_write, card.output), (4.0, 0.2, 5.0, 20.0))
+        fast = lookup_rate_card("claude-opus-5-5-high-fast")
+        self.assertEqual((fast.input, fast.cache_write, fast.output), (8.0, 10.0, 40.0))
+
+    def test_flash_uses_standard_rates_not_expired_launch_promo(self) -> None:
+        card = lookup_rate_card("swe-2-flash-medium")
+        self.assertIsNotNone(card)
+        self.assertEqual((card.input, card.cache_read, card.cache_write, card.output), (0.1, 0.01, 0.125, 0.5))
+
+    def test_fusion_resolves_to_lead_model_rates(self) -> None:
+        card = lookup_rate_card("fusion-claude-opus-5-low-sidekick-claude-haiku-5-5-medium")
+        self.assertIsNotNone(card)
+        self.assertEqual(card.approximation, "fusion-lead-rate")
+        lead = lookup_rate_card("claude-opus-5-low")
+        self.assertEqual((card.input, card.output), (lead.input, lead.output))
+
+    def test_unknown_variant_falls_back_to_family_base_rate(self) -> None:
+        card = lookup_rate_card("claude-opus-5-5-ultra")
+        self.assertIsNotNone(card)
+        self.assertEqual(card.approximation, "family-base-rate")
+        self.assertEqual((card.input, card.cache_read, card.cache_write, card.output), (4.0, 0.2, 5.0, 20.0))
+        fast = lookup_rate_card("claude-opus-5-5-ultra-fast")
+        self.assertIsNotNone(fast)
+        self.assertEqual((fast.input, fast.output), (8.0, 40.0))
+
+    def test_unknown_future_family_stays_unpriced(self) -> None:
+        self.assertIsNone(lookup_rate_card("claude-opus-6-0-high"))
+        self.assertIsNone(lookup_rate_card("kimi-k2-8"))
+
+    def test_family_fallback_never_crosses_subfamily_boundaries(self) -> None:
+        flash = lookup_rate_card("swe-2-flash")
+        self.assertIsNotNone(flash)
+        self.assertEqual((flash.input, flash.output), (0.1, 0.5), "bare flash must not inherit swe-2/swe-2.1 discount rates")
+        self.assertEqual(flash.rate_uid, "swe-2-flash-high")
+        carbon = lookup_rate_card("gemini-4-carbon")
+        self.assertIsNotNone(carbon)
+        self.assertTrue(carbon.rate_uid.startswith("gemini-4-carbon"), "bare carbon must not borrow argon/hydrogen/neon rates")
+        swe2 = lookup_rate_card("swe-2")
+        self.assertIsNotNone(swe2)
+        self.assertEqual((swe2.input, swe2.output), (0.5, 2.5), "bare swe-2 resolves to the discount-pinned family")
+        ultra_fast = lookup_rate_card("claude-opus-5-5-ultra-fast")
+        self.assertEqual((ultra_fast.input, ultra_fast.output), (8.0, 40.0), "fast variants prefer same-speed sibling rates")
+
+    def test_unpriced_models_do_not_pretend_zero_cost(self) -> None:
+        self.assertIsNone(lookup_rate_card("compactor"))
+        cost = cost_for_usage("compactor", 10**6, 10**6, 10**6, 10**6)
+        self.assertFalse(cost.priced)
+        self.assertEqual(cost.total_cost, 0.0)
+        self.assertIsNone(lookup_rate_card("totally-unknown-future-model"))
+
+    def test_cost_math_follows_vendor_billing_components(self) -> None:
+        cost = cost_for_usage("claude-opus-5-5-high", 2_000_000, 1_000_000, 10_000_000, 1_000_000)
+        self.assertTrue(cost.priced)
+        self.assertAlmostEqual(cost.input_cost, 8.0)
+        self.assertAlmostEqual(cost.cache_read_cost, 2.0)
+        self.assertAlmostEqual(cost.cache_write_cost, 5.0)
+        self.assertAlmostEqual(cost.output_cost, 20.0)
+        self.assertAlmostEqual(cost.total_cost, 35.0)
+        self.assertEqual(cost.cache_write_unpriced_tokens, 0)
+
+    def test_missing_cache_write_rate_is_flagged_not_zeroed(self) -> None:
+        card = lookup_rate_card("gemini-4-carbon-high")
+        self.assertIsNotNone(card)
+        self.assertIsNone(card.cache_write)
+        cost = cost_for_usage("gemini-4-carbon-high", 1000, 1000, 1000, 5000)
+        self.assertTrue(cost.priced)
+        self.assertEqual(cost.cache_write_cost, 0.0)
+        self.assertEqual(cost.cache_write_unpriced_tokens, 5000)
+
+    def test_pricing_snapshot_shape_and_coverage(self) -> None:
+        self.assertGreater(len(MODEL_RATES), 200)
+        for uid, rates in MODEL_RATES.items():
+            self.assertEqual(len(rates), 4, uid)
+            self.assertIn(uid, RATE_SOURCES, uid)
+        for required in ("swe-2-1-max", "swe-2-max", "claude-opus-5-5-high", "gemini-4-carbon-high"):
+            self.assertIn(required, MODEL_RATES)
+        self.assertNotIn("compactor", MODEL_RATES)
+        self.assertFalse(any(uid.startswith("fusion-") for uid in MODEL_RATES))
+
+    def test_cost_analysis_aggregates_per_day_and_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                rows = [
+                    self.usage_row("r1", "swe-2-1-max", "2026-12-09", 1_000_000, 1_000_000, 10_000_000, 0),
+                    self.usage_row("r2", "swe-2-1-max", "2026-12-09", 1_000_000, 1_000_000, 10_000_000, 0),
+                    self.usage_row("r3", "claude-opus-5-5-high", "2026-12-09", 1_000_000, 1_000_000, 0, 1_000_000),
+                    self.usage_row("r4", "swe-2-1-max", "2026-12-08", 2_000_000, 0, 0, 0),
+                    self.usage_row("r5", "compactor", "2026-12-08", 5_000_000, 1_000_000, 0, 0),
+                ]
+                with conn:
+                    insert_rows(conn, "usage_events", rows)
+                result = build_cost_analysis(conn)
+            finally:
+                conn.close()
+
+        self.assertEqual(result["unpriced_models"], ["compactor"])
+        by_date = {row["date"]: row for row in result["daily"]}
+        day9 = by_date["2026-12-09"]
+        # swe: 2 rows x (1M in + 10M cr + 1M out) = 2 x (0.5 + 0.5 + 2.5) = 7.0
+        # claude: 1M in x 4 + 1M cw x 5 + 1M out x 20 = 4 + 5 + 20 = 29.0
+        self.assertAlmostEqual(day9["total_cost_usd"], 36.0, places=4)
+        self.assertEqual(day9["generations"], 3)
+        day8 = by_date["2026-12-08"]
+        # swe: 2M in x 0.5 = 1.0; compactor unpriced contributes nothing
+        self.assertAlmostEqual(day8["total_cost_usd"], 1.0, places=4)
+        self.assertTrue(day8["has_unpriced"])
+        self.assertFalse(day9["has_unpriced"])
+        self.assertAlmostEqual(result["total_cost_usd"], 37.0, places=4)
+        models = {row["model"]: row for row in result["by_model"]}
+        self.assertAlmostEqual(models["swe-2-1-max"]["total_cost_usd"], 8.0, places=4)
+        self.assertEqual(models["compactor"]["priced"], False)
+        self.assertEqual(models["swe-2-1-max"]["rate_card"]["source"], "swe-promo-pinned")
+
+    def test_costs_endpoint_serves_cost_analysis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path = root / "source.db"
+            source = sqlite3.connect(source_path)
+            source.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, model TEXT NOT NULL, title TEXT)")
+            source.commit()
+            source.close()
+
+            sqlite_path = root / "analytics.db"
+            conn = connect(sqlite_path)
+            try:
+                with conn:
+                    insert_rows(conn, "usage_events", [
+                        self.usage_row("r1", "swe-2-max", "2026-12-09", 1_000_000, 1_000_000, 0, 0),
+                    ])
+            finally:
+                conn.close()
+
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("<html></html>", encoding="utf-8")
+            report_path = root / "report.md"
+            report_path.write_text("# report", encoding="utf-8")
+            handler = make_handler(source_path, root / "logs", sqlite_path, report_path, web_root)
+            server = WebUIHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, name="test-webui-costs", daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/api/costs"
+                with urllib.request.urlopen(url, timeout=3) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(payload["unpriced_models"], [])
+                self.assertAlmostEqual(payload["total_cost_usd"], 3.0, places=4)
+                self.assertEqual(payload["daily"][0]["date"], "2026-12-09")
+                self.assertIn("pricing_meta", payload)
+                self.assertTrue(any("折扣价" in rule for rule in payload["pricing_meta"]["rules"]))
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
+
+    def test_cost_ui_static_elements_exist(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('data-page="cost"', index_html)
+        self.assertIn('id="page-cost"', index_html)
+        self.assertIn('id="cost-daily-table"', index_html)
+        self.assertIn('id="cost-rate-table"', index_html)
+        self.assertIn("renderCosts", app_js)
+        self.assertIn("/api/costs", app_js)
 
 
 if __name__ == "__main__":

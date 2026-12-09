@@ -11,6 +11,7 @@
 - 付费 usage quota 命中前后的付费 Claude 用量滚动/日历对照窗口；
 - 限额命中时的 24h 滑动窗口与自然日累计对照，用于评估可能的上限口径；
 - WebUI 中按日/周/月选择具体周期，并查看对应环比、上周/上月/去年同期；
+- 每日模型用量按 Devin 官方定价折算的标准 API 成本（成本折算页），含日×模型明细与定价依据；
 - 多设备、多账号 token 聚合：按设备、按账号、按设备×账号查看全部已汇聚事实；
 - 可选 PostgreSQL 双向最终一致同步：本地 SQLite 先写入，设备间异步交换不可变事实；
 - WebUI token 精确/示意显示切换（示意：K/m/b）与 UTC / UTC+8 时间显示切换；
@@ -82,7 +83,7 @@ uv run python scripts/webui_service.py stop
 uv run devin-tokens serve
 ```
 
-默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 设备/账号 / 周期分析 / 限流分析”四个页面；“同步数据”按钮会增量合并源数据库中截至上一完整分钟的 generation，并重算聚合与报告；“关闭服务”按钮会请求 localhost 后端优雅退出，适用于后台静默服务和前台服务，避免关闭浏览器标签页后遗留不可见进程。启用 PostgreSQL 后，前台 `serve` 或后台服务会同时运行异步同步 worker；“设备/账号”页展示待推送数、最近错误与拉取水位。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。Session Top 以用户可见标题显示，内部 session id 仅保留在 tooltip 与 API 字段中；标题映射是 loopback 请求下的运行时只读注释，不进入 SQLite 或报告。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。停机接口仅接受 loopback 客户端且要求内部确认头，降低被浏览器跨站请求误触发的风险。
+默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 设备/账号 / 周期分析 / 成本折算 / 限流分析 / 迁移包”六个页面；“同步数据”按钮会增量合并源数据库中截至上一完整分钟的 generation，并重算聚合与报告；“关闭服务”按钮会请求 localhost 后端优雅退出，适用于后台静默服务和前台服务，避免关闭浏览器标签页后遗留不可见进程。启用 PostgreSQL 后，前台 `serve` 或后台服务会同时运行异步同步 worker；“设备/账号”页展示待推送数、最近错误与拉取水位。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。Session Top 以用户可见标题显示，内部 session id 仅保留在 tooltip 与 API 字段中；标题映射是 loopback 请求下的运行时只读注释，不进入 SQLite 或报告。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。停机接口仅接受 loopback 客户端且要求内部确认头，降低被浏览器跨站请求误触发的风险。
 
 ## 测试与验证
 
@@ -192,3 +193,24 @@ total_tokens         = context_input_tokens + output_tokens
 ```
 
 `total_tokens` 是模型侧总处理量，不是厂商账单口径；免费限额可能使用服务端未暴露的权重、窗口或模型分组。速率桶按 generation 完成时间归因，分钟/小时 `tok/s` 是桶内 token 数除以桶秒数。`rate_limit_recovery` 的“估算恢复 total/h”是 reset 后完成的免费 SWE generation 消耗除以实际可运行小时数的观察折算值，不是官方配额恢复速率。当前按启发式把 `swe-*` 归为免费限额相关、`claude-*` 归为付费 quota 相关、`compactor`/未知不归因；这是本地观测映射，不是官方计费文档。周期分析中的“上月同期”对不存在日数会回退到上月最后一日并明确备注；超出本地导入范围的参考周期不会按 0 计算。
+
+## 标准 API 成本折算
+
+WebUI「成本折算」页把每日模型用量折算成标准 API 成本（美元）。成本在 `/api/costs` 查询时从 `usage_events` 事实表现算，不写 SQLite 派生表，因此定价快照更新会 retroactively 生效，也不需要 schema migration。计费分量与厂商账单口径一致：未缓存输入按输入价、缓存读按缓存读价、已上报缓存写按缓存写价、输出按输出价，均为每 1M token 美元价。
+
+定价来源是 **Devin 官方定价**（不是厂商 API 标价），快照嵌入 `src/devin_token_analytics/pricing_data.py`，由 `scripts/generate_pricing_snapshot.py` 生成：
+
+1. `devin models list --format json`：账号级实时官方价格（输入/缓存读/输出），也是 Devin 文档推荐的程序化定价来源；
+2. `docs.devin.ai/desktop/models` 页面嵌入的定价表（2026-11-09 快照）：唯一带缓存写价格的公开来源，其缓存写列本来就是短时长档（如 Anthropic 5 分钟写入 = 1.25×输入价）；
+3. 项目固定规则：长期免费的 **swe-2 / swe-2.1 非 lightning 变体**按官方折扣价 `$0.50 输入 / $2.50 输出 / $0.05 缓存读` 折算——它们在 Devin Desktop/CLI 长期免费且官方公布过该折扣价，用 list price（$2~3/$10~15）会高估标准成本；**SWE-2 Flash 非 lightning 变体**按其官方标准价 `$0.10/$0.50/$0.01/$0.125`（文档表内还是已过期的首发 75 折促销价，CLI 对付费计划显示免费，因此显式固定）。
+
+重要口径说明：
+
+- 这是**标准成本折算**，不是账号实际账单：quota 抵扣、免费推广、ACU 合同价、按任务计价在本地数据中不可见；
+- `compactor` 等内部模型无官方定价，其 token **不计入成本**并单独标记为未定价，绝不按 0 成本 silently 处理；
+- 官方未公布缓存写价格的模型（如 gemini-4-carbon），其缓存写 token 不计价并在 API 中单独计数；实践中只有 Claude 系列上报 cache_creation，且 Claude 全家族都有官方缓存写价；
+- fusion 变体按 lead 模型费率整体折算（sidekick token 在本地指标中无法区分），属于高估方向的近似；
+- 快照后新出现的未知变体按家族标准费率近似（不跨越版本边界，快速变体优先匹配同速档）；完全未知的模型保持未定价；
+- lightning/fast/priority 变体按官方高价计费，不适用 SWE 折扣价。
+
+定价快照刷新流程（模型或价格更新后）：重新运行 `devin models list --format json` 与抓取 docs 页面，执行 `uv run python scripts/generate_pricing_snapshot.py`，审查 diff 后提交。

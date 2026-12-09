@@ -35,6 +35,7 @@ from .db import (
 from .identity import annotate_fact_rows, build_identity_context, dimension_rows
 from .pgsql_sync import get_sync_status, start_pg_sync_worker
 from .portable_bundle import MAX_JSON_BODY_BYTES, PortableBundleError, create_portable_bundle
+from .pricing import build_cost_analysis
 from .extract import (
     build_rate_limit_episodes,
     build_usage_quota_episodes,
@@ -424,6 +425,13 @@ def make_handler(
                     try:
                         period_rows = db_rows(conn, f"SELECT * FROM {table} ORDER BY period_key")
                         _json_response(self, compare_period(period_rows, period_type, key))
+                    finally:
+                        conn.close()
+                    return
+                if path == "/api/costs":
+                    conn = connect(sqlite_path)
+                    try:
+                        _json_response(self, build_cost_analysis(conn))
                     finally:
                         conn.close()
                     return

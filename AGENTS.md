@@ -50,6 +50,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-pg-cred-mi
 
 - 修改便携迁移包生成逻辑时同步更新 `templates/portable/`、`docs/CR-001-portable-migration-bundle.md`、`docs/DISTRIBUTION.md`、`docs/POSTGRESQL_SETUP.md` 和测试；输出目录中的脚本是生成产物，不作为权威来源手工维护。
 - 修改 token 口径时同步更新 `README.md`、报告说明和测试。
+- `pricing_data.py` 是 `scripts/generate_pricing_snapshot.py` 的生成产物，不得手工编辑；刷新定价快照后必须审查 diff（尤其是 SWE 固定折扣价 `swe-promo-pinned`/`swe-flash-standard-pinned` 条目不被上游促销或免费标价覆盖），并同步更新测试中硬编码的费率断言与 `README.md` 的口径说明。成本折算是标准成本参考，不得在文档或 UI 中宣传成账号实际账单。
 - 修改 SQLite schema 时同步更新 `db.py`、`pgsql_sync.py` 的中心表映射、分析表生成逻辑和 `docs/ARCHITECTURE.md`；优先考虑 additive migration。
 - PostgreSQL 只能作为异步最终一致交换层；本机 SQLite 写入、分析和 WebUI 不得因 PostgreSQL 不可用而失败。复制协议只 upsert 隐私安全事实，不传播删除。
 - 设备维度默认使用 Devin `installation_id`；账号归因是 best-effort，不得在文档或 UI 中宣传为服务端精确账单归因。

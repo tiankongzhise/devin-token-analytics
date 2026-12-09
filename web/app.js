@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const state = { data: null, tokenMode: "precise", timeMode: "local", serverStopped: false };
+const state = { data: null, costs: null, tokenMode: "precise", timeMode: "local", serverStopped: false };
 const SHUTDOWN_HEADER = 'X-Devin-Token-Analytics-Shutdown';
 const SHUTDOWN_HEADER_VALUE = 'confirmed';
 const PORTABLE_BUNDLE_HEADER = 'X-Devin-Token-Analytics-Portable-Bundle';
@@ -36,6 +36,19 @@ function fmtFloat(value, digits = 2) {
 function fmtShare(value) {
   if (value === null || value === undefined) return '—';
   return `${(Number(value) * 100).toFixed(2)}%`;
+}
+
+function fmtUsd(value) {
+  if (value === null || value === undefined) return '—';
+  const n = Number(value);
+  if (n !== 0 && Math.abs(n) < 0.01) return `<span title="$${n.toFixed(6)}">$${n.toFixed(4)}</span>`;
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtRate(value) {
+  if (value === null || value === undefined) return '<span class="muted">未公布</span>';
+  const n = Number(value);
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 4 })}`;
 }
 
 function fmtPct(value) {
@@ -504,6 +517,128 @@ function renderLimitWindows() {
   $('limit-inference').innerHTML = notes.map((x)=>`<p class="muted">${esc(x)}</p>`).join('');
 }
 
+function costSourceLabel(source) {
+  return {
+    'cli+docs': '账号实时+文档表',
+    'cli-only': '账号实时（无官方缓存写价）',
+    'docs-only': '文档表快照',
+    'swe-promo-pinned': 'SWE 官方折扣价（固定）',
+    'swe-flash-standard-pinned': 'Flash 官方标准价（固定）',
+  }[source] || source || '—';
+}
+
+function costApproxLabel(value) {
+  return {
+    'fusion-lead-rate': 'fusion 按 lead 模型费率折算（高估方向近似）',
+    'family-base-rate': '按模型家族基础费率近似',
+  }[value] || null;
+}
+
+function localDateKey(offsetDays = 0) {
+  const now = new Date();
+  const local = new Date(now.getTime() + 8 * 3600 * 1000 + offsetDays * 86400 * 1000);
+  return local.toISOString().slice(0, 10);
+}
+
+function costPartsCell(row) {
+  if (row.priced === false) return '<span class="muted">—</span>';
+  return `<span class="muted">入</span>${fmtUsd(row.input_cost_usd)} <span class="muted">读</span>${fmtUsd(row.cache_read_cost_usd)} <span class="muted">写</span>${fmtUsd(row.cache_write_cost_usd)} <span class="muted">出</span>${fmtUsd(row.output_cost_usd)}`;
+}
+
+function renderCosts() {
+  const costs = state.costs;
+  if (!costs) return;
+  const daily = costs.daily || [];
+  const byModel = costs.by_model || [];
+
+  const todayKey = localDateKey(0);
+  const yesterdayKey = localDateKey(-1);
+  const weekStartKey = localDateKey(-6);
+  const byDate = Object.fromEntries(daily.map((row) => [row.date, row]));
+  const todayCost = (byDate[todayKey] || {}).total_cost_usd;
+  const yesterdayCost = (byDate[yesterdayKey] || {}).total_cost_usd;
+  const trailing7 = daily.filter((row) => row.date >= weekStartKey && row.date <= todayKey)
+    .reduce((sum, row) => sum + (row.total_cost_usd || 0), 0);
+  const unpriced = costs.unpriced_models || [];
+  $('cost-kpis').innerHTML = [
+    card('今日折算成本', fmtUsd(todayCost ?? 0).replace(/<[^>]+>/g, ''), todayKey),
+    card('昨日折算成本', fmtUsd(yesterdayCost ?? 0).replace(/<[^>]+>/g, ''), yesterdayKey),
+    card('近 7 天折算成本', fmtUsd(trailing7).replace(/<[^>]+>/g, ''), `${weekStartKey} → ${todayKey}`),
+    card('全部历史折算成本', fmtUsd(costs.total_cost_usd).replace(/<[^>]+>/g, ''), `${daily.length} 个有用量自然日`),
+    card('未定价模型', unpriced.length ? unpriced.join(', ') : '无', unpriced.length ? '其 token 不计入成本' : '全部模型均有官方定价', unpriced.length ? 'warn' : ''),
+  ].join('');
+
+  const dailyRows = daily.map((row) => [
+    row.date,
+    fmtUsd(row.total_cost_usd),
+    costPartsCell(row),
+    fmtInt(row.generations),
+    fmtTok(row.total_tokens),
+    row.has_unpriced ? '<span class="negative">含未定价</span>' : '否',
+  ]);
+  table($('cost-daily-table'), ['日期', '折算成本', '成本构成（入/读/写/出）', 'gen', 'total tokens', '含未定价模型'], dailyRows, '无用量数据');
+
+  const dayModelRows = [];
+  for (const day of daily) {
+    for (const modelRow of day.models || []) {
+      dayModelRows.push([
+        day.date,
+        modelRow.model,
+        modelRow.priced ? fmtUsd(modelRow.total_cost_usd) : '<span class="muted">未定价</span>',
+        costPartsCell(modelRow),
+        fmtInt(modelRow.generations),
+        fmtTok(modelRow.total_tokens),
+      ]);
+    }
+  }
+  table($('cost-daily-model-table'), ['日期', '模型', '折算成本', '成本构成（入/读/写/出）', 'gen', 'total tokens'], dayModelRows, '无用量数据');
+
+  const modelRows = byModel.map((row) => {
+    const card_ = row.rate_card || {};
+    const approx = costApproxLabel(card_.approximation);
+    return [
+      row.model,
+      row.priced ? fmtUsd(row.total_cost_usd) : '<span class="muted">未定价</span>',
+      costPartsCell(row),
+      fmtTok(row.input_tokens),
+      fmtTok(row.cache_read_tokens),
+      fmtTok(row.cache_creation_tokens),
+      fmtTok(row.output_tokens),
+      fmtInt(row.generations),
+      approx || (row.cache_write_unpriced_tokens ? `<span class="muted">缓存写 ${fmtInt(row.cache_write_unpriced_tokens)} tok 无官方价未计</span>` : ''),
+    ];
+  });
+  table($('cost-model-table'), ['模型', '折算成本', '成本构成（入/读/写/出）', '输入 tok', '缓存读 tok', '缓存写 tok', '输出 tok', 'gen', '备注'], modelRows, '无用量数据');
+
+  const rateRows = byModel.filter((row) => row.rate_card).map((row) => {
+    const card_ = row.rate_card;
+    const approx = costApproxLabel(card_.approximation);
+    return [
+      row.model,
+      fmtRate(card_.input_per_million),
+      fmtRate(card_.cache_read_per_million),
+      fmtRate(card_.cache_write_per_million),
+      fmtRate(card_.output_per_million),
+      costSourceLabel(card_.source) + (card_.rate_uid !== card_.model_uid ? `（按 ${esc(card_.rate_uid)}）` : '') + (approx ? ` · ${esc(approx)}` : ''),
+    ];
+  });
+  table($('cost-rate-table'), ['模型', '输入 $/1M', '缓存读 $/1M', '缓存写 $/1M', '输出 $/1M', '定价依据'], rateRows, '无定价数据');
+
+  const catalogRows = (costs.catalog || []).map((row) => [
+    row.model_uid,
+    fmtRate(row.input_per_million),
+    fmtRate(row.cache_read_per_million),
+    fmtRate(row.cache_write_per_million),
+    fmtRate(row.output_per_million),
+    costSourceLabel(row.source),
+  ]);
+  table($('cost-catalog-table'), ['模型', '输入 $/1M', '缓存读 $/1M', '缓存写 $/1M', '输出 $/1M', '定价来源'], catalogRows, '无定价目录');
+
+  const meta = costs.pricing_meta || {};
+  $('cost-pricing-meta').textContent = `快照生成 ${meta.generated_on || '—'} · 文档表 ${meta.docs_table_date || '—'} · 来源：devin models list（账号级）+ docs.devin.ai/desktop/models`;
+  $('cost-rules').innerHTML = `<ul class="muted rules">${(meta.rules || []).map((rule) => `<li>${esc(rule)}</li>`).join('')}</ul>`;
+}
+
 function renderAll() {
   renderKpis();
   renderLimit();
@@ -518,8 +653,20 @@ function renderAll() {
   renderTrends();
   renderPeriodTables();
   renderLimitWindows();
+  renderCosts();
   populatePeriodKeys();
   loadPeriodAnalysis().catch((error)=>{$('period-note').textContent=error.message});
+}
+
+async function loadCosts() {
+  try {
+    const response = await fetch('/api/costs', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    state.costs = await response.json();
+  } catch (error) {
+    state.costs = null;
+    $('cost-kpis').innerHTML = `<div class="card warn"><div class="label">成本折算</div><div class="value">载入失败</div><div class="sub">${esc(error.message)}</div></div>`;
+  }
 }
 
 async function load() {
@@ -527,7 +674,10 @@ async function load() {
   status.className = 'status';
   status.textContent = '正在载入 dashboard…';
   try {
-    const response = await fetch('/api/dashboard', { cache: 'no-store' });
+    const [response] = await Promise.all([
+      fetch('/api/dashboard', { cache: 'no-store' }),
+      loadCosts(),
+    ]);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     state.data = await response.json();
     renderAll();
