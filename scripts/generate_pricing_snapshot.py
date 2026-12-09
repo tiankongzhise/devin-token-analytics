@@ -68,8 +68,13 @@ def _is_discounted_swe(uid: str) -> bool:
     return uid == "swe-2" or bool(re.fullmatch(r"swe-2-(medium|high|max|low|xhigh)", uid))
 
 
-def parse_cli_models(path: Path | None) -> tuple[dict[str, tuple[float | None, ...]], str]:
-    """Parse `devin models list --format json` into uid -> (input, cache_read, None, output)."""
+def parse_cli_models(path: Path | None) -> tuple[dict[str, tuple[float | None, ...]], dict[str, str], str]:
+    """Parse `devin models list --format json` into rates and per-variant cost tiers.
+
+    Free variants carry no cost_summary at all, so tier extraction must scan every
+    variant rather than only the priced ones. The tier is account-catalog data:
+    it reflects what the generating account's plan reports at snapshot time.
+    """
     if path is not None:
         payload = path.read_text(encoding="utf-8")
     else:
@@ -82,11 +87,17 @@ def parse_cli_models(path: Path | None) -> tuple[dict[str, tuple[float | None, .
         payload = result.stdout
     data = json.loads(payload)
     rates: dict[str, tuple[float | None, ...]] = {}
+    tiers: dict[str, str] = {}
     for family in data.get("families", []):
         for variant in family.get("variants", []):
             uid = variant.get("model_uid") or ""
+            if not uid or uid.startswith("fusion-"):
+                continue
+            tier = variant.get("cost_tier")
+            if tier:
+                tiers[uid] = str(tier)
             summary = variant.get("cost_summary") or ""
-            if not uid or uid.startswith("fusion-") or not summary:
+            if not summary:
                 continue
 
             def grab(label: str) -> float | None:
@@ -99,7 +110,7 @@ def parse_cli_models(path: Path | None) -> tuple[dict[str, tuple[float | None, .
             if inp is None and cached is None and out is None:
                 continue
             rates[uid] = (inp, cached, None, out)
-    return rates, "cli-live"
+    return rates, tiers, "cli-live"
 
 
 def parse_docs_table(path: Path | None) -> tuple[dict[str, tuple[float | None, ...]], str]:
@@ -180,6 +191,7 @@ def merge_rates(
 def render_module(
     rates: dict[str, tuple[float | None, ...]],
     sources: dict[str, str],
+    tiers: dict[str, str],
     docs_label: str,
 ) -> str:
     today = date.today().isoformat()
@@ -229,6 +241,16 @@ def render_module(
     lines += [
         "}",
         "",
+        "# uid -> cost tier reported by the generating account's `devin models list`",
+        "# catalog ('Free' / 'Low cost' / 'Med cost' / 'High cost'). uids absent here",
+        "# had no tier in the catalog (e.g. adaptive) or are docs-only rows.",
+        "MODEL_COST_TIERS: dict[str, str] = {",
+    ]
+    for uid in sorted(tiers):
+        lines.append(f"    {uid!r}: {tiers[uid]!r},")
+    lines += [
+        "}",
+        "",
     ]
     return "\n".join(lines)
 
@@ -240,7 +262,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=OUTPUT_PATH)
     args = parser.parse_args()
 
-    cli_rates, cli_label = parse_cli_models(args.cli_json)
+    cli_rates, cli_tiers, cli_label = parse_cli_models(args.cli_json)
     docs_rates, docs_label = parse_docs_table(args.docs_html)
     if len(docs_rates) < 100:
         print(
@@ -257,11 +279,13 @@ def main() -> int:
         )
         return 1
     rates, sources = merge_rates(cli_rates, docs_rates)
-    content = render_module(rates, sources, docs_label)
+    content = render_module(rates, sources, cli_tiers, docs_label)
     args.output.write_text(content, encoding="utf-8")
     print(f"wrote {args.output} with {len(rates)} model rates ({cli_label}, {docs_label})")
     missing_cw = sum(1 for r in rates.values() if r[2] is None)
     print(f"models without published cache-write rate: {missing_cw}")
+    free_count = sum(1 for tier in cli_tiers.values() if tier == "Free")
+    print(f"cost tiers embedded: {len(cli_tiers)} variants, {free_count} of them Free")
     return 0
 
 

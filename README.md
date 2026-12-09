@@ -204,13 +204,15 @@ WebUI「成本折算」页把每日模型用量折算成标准 API 成本（美�
 2. `docs.devin.ai/desktop/models` 页面嵌入的定价表（2026-11-09 快照）：唯一带缓存写价格的公开来源，其缓存写列本来就是短时长档（如 Anthropic 5 分钟写入 = 1.25×输入价）；
 3. 项目固定规则：长期免费的 **swe-2 / swe-2.1 非 lightning 变体**按官方折扣价 `$0.50 输入 / $2.50 输出 / $0.05 缓存读` 折算——它们在 Devin Desktop/CLI 长期免费且官方公布过该折扣价，用 list price（$2~3/$10~15）会高估标准成本；**SWE-2 Flash 非 lightning 变体**按其官方标准价 `$0.10/$0.50/$0.01/$0.125`（文档表内还是已过期的首发 75 折促销价，CLI 对付费计划显示免费，因此显式固定）。
 
+**Free / Usage 拆分**：页面把折算成本按计费类别分成三桶——**Free**（账号级 `devin models list` 目录中 `cost_tier` 标记为 Free 的变体，快照生成时为 swe-2 / swe-2.1 / swe-2-flash 的非 lightning 变体）、**Usage**（其余计费模型，含 lightning/fast/priority 速度档——即使在 swe 家族内也始终计费）、**未定价**（无官方定价的内部模型，不参与折算）。顶部 hero 区给出两类的全部历史折算总额与 token/generation 量，KPI 卡片、每日表、日×模型明细与模型汇总全部按类分列或标注。分类依据是快照生成时账号目录的 cost_tier（随定价快照一同嵌入 `MODEL_COST_TIERS`）；历史期间免费状态的变化（如促销开始/截止）无法在本地数据中还原，极端情况下可能与消费当时的计费状态不一致。
+
 重要口径说明：
 
 - 这是**标准成本折算**，不是账号实际账单：quota 抵扣、免费推广、ACU 合同价、按任务计价在本地数据中不可见；
 - `compactor` 等内部模型无官方定价，其 token **不计入成本**并单独标记为未定价，绝不按 0 成本 silently 处理；
 - 官方未公布缓存写价格的模型（如 gemini-4-carbon），其缓存写 token 不计价并在 API 中单独计数；实践中只有 Claude 系列上报 cache_creation，且 Claude 全家族都有官方缓存写价；
-- fusion 变体按 lead 模型费率整体折算（sidekick token 在本地指标中无法区分），属于高估方向的近似；
-- 快照后新出现的未知变体按家族标准费率近似（不跨越版本边界，快速变体优先匹配同速档）；完全未知的模型保持未定价；
+- fusion 变体按 lead 模型费率与计费类别整体折算（sidekick token 在本地指标中无法区分），属于高估方向的近似；
+- 快照后新出现的未知变体按家族标准费率与类别近似（不跨越版本边界，快速变体优先匹配同速档；带速度档标记的变体永不继承 Free 类别）；完全未知的模型保持未定价；
 - lightning/fast/priority 变体按官方高价计费，不适用 SWE 折扣价。
 
 定价快照刷新流程（模型或价格更新后）：重新运行 `devin models list --format json` 与抓取 docs 页面，执行 `uv run python scripts/generate_pricing_snapshot.py`，审查 diff 后提交。

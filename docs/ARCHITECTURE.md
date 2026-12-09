@@ -10,7 +10,7 @@
 | `db.py` | SQLite schema、additive migration、设备作用域导入替换、outbox 队列、聚合表替换 |
 | `pgsql_sync.py` | PostgreSQL 只读 schema readiness 检查、显式 opt-in DDL migration、幂等 upsert 推送、水位/overlap 拉取、周期全 key 对账、后台 worker |
 | `analyze.py` | token 汇总、scope、设备/账号/项目/模型/session、period、bucket、同环比；限额窗口按服务端账号维度分组（同一账号跨设备共享） |
-| `pricing.py` + `pricing_data.py` | 标准 API 成本折算：Devin 官方定价快照（`scripts/generate_pricing_snapshot.py` 生成）、模型费率解析（精确/fusion lead/家族回退）、按日×模型查询时成本聚合；不写派生表 |
+| `pricing.py` + `pricing_data.py` | 标准 API 成本折算：Devin 官方定价快照（`scripts/generate_pricing_snapshot.py` 生成，含费率与 cost_tier 计费类别）、模型费率解析（精确/fusion lead/家族回退，类别随解析继承）、按日×模型查询时成本聚合并按 free/usage/unpriced 拆分；不写派生表 |
 | `report.py` | 中文 Markdown 报告 |
 | `cli.py` | `import` / `analyze` / `report` / `sync` / `all` / `serve` 编排 |
 | `webserver.py` + `web/` | localhost WebUI；JSON API 直接查询 SQLite，前端为原生 HTML/CSS/JS；session 标题仅作运行时显示注释 |
@@ -91,7 +91,7 @@ PostgreSQL 权限分为人工初始化和运行时同步两层。`scripts/pgsql/
 
 `serve` 默认只绑定 `127.0.0.1`。`/api/dashboard` 每次请求直接查询 SQLite，因此 WebUI 不需要复制一份 JSON 数据，也不会引入 CSV。静态前端无外部 CDN 依赖。配置 PostgreSQL 时，`serve` 同时启动 daemon sync worker；`/api/sync` 在完成本机增量合并后唤醒该 worker，而不是在 HTTP 请求内长时间等待远端数据库。设备/账号页展示聚合、pending outbox、最近同步错误和拉取水位。
 
-`/api/costs` 支撑「成本折算」页：它在查询时从 `usage_events` 按 `event_date_local × generation_model` 聚合 token 量，再用 `pricing.py` 的官方定价快照折算美元成本。定价快照是嵌入仓库的生成产物（来源：`devin models list --format json` 账号级实时价 + docs.devin.ai/desktop/models 文档表缓存写价），不依赖运行时网络或 Devin CLI 可用性；长期免费的 swe-2/swe-2.1 非 lightning 变体固定按官方折扣价折算，缓存写按短时长档计费，无官方定价的模型（如 compactor）标记为未定价且其 token 不计入成本。由于成本是查询时现算，刷新定价快照会 retroactively 作用于全部历史，无需 schema migration 或重建。该折算是标准成本参考，不是账号实际账单。
+`/api/costs` 支撑「成本折算」页：它在查询时从 `usage_events` 按 `finished_at_epoch`（分析设备本地时区换算的自然日，与 `usage_daily` 同口径）× `generation_model` 聚合 token 量，再用 `pricing.py` 的官方定价快照折算美元成本。定价快照是嵌入仓库的生成产物（来源：`devin models list --format json` 账号级实时价与 cost_tier + docs.devin.ai/desktop/models 文档表缓存写价），不依赖运行时网络或 Devin CLI 可用性；长期免费的 swe-2/swe-2.1 非 lightning 变体固定按官方折扣价折算，缓存写按短时长档计费，无官方定价的模型（如 compactor）标记为未定价且其 token 不计入成本。成本同时按计费类别拆成 free / usage / unpriced 三桶：分类依据快照内嵌的 `MODEL_COST_TIERS`（账号目录 cost_tier，Free 变体归入 free，其余计费模型归入 usage），按日、按模型和总计三个维度都给出分列合计；fusion 与家族回退变体随费率解析一并继承类别，带速度档标记的变体永不继承 Free。由于成本是查询时现算，刷新定价快照会 retroactively 作用于全部历史，无需 schema migration 或重建。该折算是标准成本参考，不是账号实际账单。
 
 Session Top 需要与 Devin 侧栏的用户可见标题一致。后端仅在 loopback 客户端请求 `/api/dashboard` 时调用 `read_session_titles()` 从源 `sessions.db` 读取 `sessions.id → sessions.title` 映射，并把它作为 `session_title` 附加到当次 JSON 响应；前端以标题显示、内部 session id 为 tooltip/API 信息。该映射不写入 `usage_events`、`summary_session`、Markdown 报告或任何可提交产物；缺失标题、旧 schema、源库不可读或非 loopback 客户端都回退为内部 id。
 

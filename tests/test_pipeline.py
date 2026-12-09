@@ -1616,14 +1616,130 @@ class PricingTests(unittest.TestCase):
                 thread.join(timeout=5)
                 server.server_close()
 
+    def test_cost_class_comes_from_official_cost_tier(self) -> None:
+        for uid in ("swe-2-1-max", "swe-2-max", "swe-2-flash-medium"):
+            card = lookup_rate_card(uid)
+            self.assertEqual(card.cost_tier, "Free", uid)
+            self.assertEqual(card.cost_class, "free", uid)
+        for uid in ("swe-2-1-max-lightning", "swe-2-flash-high-lightning", "claude-opus-5-5-high", "gemini-4-carbon-high"):
+            card = lookup_rate_card(uid)
+            self.assertEqual(card.cost_class, "usage", uid)
+            self.assertNotEqual(card.cost_tier, "Free", uid)
+        adaptive = lookup_rate_card("adaptive")
+        self.assertIsNone(adaptive.cost_tier)
+        self.assertEqual(adaptive.cost_class, "usage", "tier-less priced models count as billable usage")
+
+    def test_cost_class_inheritance_in_family_fallback(self) -> None:
+        self.assertEqual(lookup_rate_card("swe-2").cost_class, "free")
+        self.assertEqual(lookup_rate_card("swe-2-1-ultra").cost_class, "free")
+        lightning = lookup_rate_card("swe-2-1-ultra-lightning")
+        self.assertEqual(lightning.cost_class, "usage", "lightning variants never inherit the free tier")
+        self.assertNotEqual(lightning.cost_tier, "Free")
+
+    def test_cost_analysis_splits_free_usage_and_unpriced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                rows = [
+                    self.usage_row("r1", "swe-2-1-max", "2026-12-09", 1_000_000, 1_000_000, 10_000_000, 0),
+                    self.usage_row("r2", "swe-2-1-max-lightning", "2026-12-09", 1_000_000, 1_000_000, 0, 0),
+                    self.usage_row("r3", "claude-opus-5-5-high", "2026-12-09", 1_000_000, 1_000_000, 0, 1_000_000),
+                    self.usage_row("r4", "compactor", "2026-12-09", 5_000_000, 1_000_000, 0, 0),
+                ]
+                with conn:
+                    insert_rows(conn, "usage_events", rows)
+                result = build_cost_analysis(conn)
+            finally:
+                conn.close()
+
+        totals = result["class_totals"]
+        # free: 1M in x 0.5 + 10M cr x 0.05 + 1M out x 2.5 = 0.5 + 0.5 + 2.5 = 3.5
+        self.assertAlmostEqual(totals["free"]["total_cost_usd"], 3.5, places=4)
+        self.assertEqual(totals["free"]["generations"], 1)
+        # usage: lightning 1M in x 5 + 1M out x 25 = 30.0; opus 4 + 5 + 20 = 29.0
+        self.assertAlmostEqual(totals["usage"]["total_cost_usd"], 59.0, places=4)
+        self.assertEqual(totals["usage"]["generations"], 2)
+        # unpriced: no cost but token/generation counts still visible
+        self.assertEqual(totals["unpriced"]["total_cost_usd"], 0.0)
+        self.assertEqual(totals["unpriced"]["generations"], 1)
+        self.assertEqual(totals["unpriced"]["total_tokens"], 6_000_000)
+
+        day = result["daily"][0]
+        self.assertAlmostEqual(day["classes"]["free"]["total_cost_usd"], 3.5, places=4)
+        self.assertAlmostEqual(day["classes"]["usage"]["total_cost_usd"], 59.0, places=4)
+        self.assertEqual(day["classes"]["unpriced"]["generations"], 1)
+        self.assertAlmostEqual(day["total_cost_usd"], 62.5, places=4)
+
+        model_classes = {row["model"]: row["cost_class"] for row in result["by_model"]}
+        self.assertEqual(
+            model_classes,
+            {"swe-2-1-max": "free", "swe-2-1-max-lightning": "usage", "claude-opus-5-5-high": "usage", "compactor": "unpriced"},
+        )
+        ordered_classes = [row["cost_class"] for row in result["by_model"]]
+        self.assertEqual(ordered_classes, sorted(ordered_classes, key={"free": 0, "usage": 1, "unpriced": 2}.get),
+                         "model rows group free first, then usage, then unpriced")
+        day_model_classes = {row["model"]: row["cost_class"] for row in day["models"]}
+        self.assertEqual(day_model_classes["swe-2-1-max"], "free")
+        self.assertEqual(day_model_classes["compactor"], "unpriced")
+
+    def test_costs_endpoint_includes_class_totals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path = root / "source.db"
+            source = sqlite3.connect(source_path)
+            source.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, model TEXT NOT NULL, title TEXT)")
+            source.commit()
+            source.close()
+
+            sqlite_path = root / "analytics.db"
+            conn = connect(sqlite_path)
+            try:
+                with conn:
+                    insert_rows(conn, "usage_events", [
+                        self.usage_row("r1", "swe-2-max", "2026-12-09", 1_000_000, 1_000_000, 0, 0),
+                        self.usage_row("r2", "claude-sonnet-5-5-xhigh", "2026-12-09", 1_000_000, 1_000_000, 0, 0),
+                    ])
+            finally:
+                conn.close()
+
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("<html></html>", encoding="utf-8")
+            report_path = root / "report.md"
+            report_path.write_text("# report", encoding="utf-8")
+            handler = make_handler(source_path, root / "logs", sqlite_path, report_path, web_root)
+            server = WebUIHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, name="test-webui-costs-split", daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/api/costs"
+                with urllib.request.urlopen(url, timeout=3) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                totals = payload["class_totals"]
+                # swe-2-max free: 1M in x 0.5 + 1M out x 2.5 = 3.0
+                self.assertAlmostEqual(totals["free"]["total_cost_usd"], 3.0, places=4)
+                # sonnet: 1M in x 2 + 1M out x 10 = 12.0
+                self.assertAlmostEqual(totals["usage"]["total_cost_usd"], 12.0, places=4)
+                self.assertEqual(set(totals), {"free", "usage", "unpriced"})
+                self.assertIn("cost_tier", payload["catalog"][0])
+                free_catalog = [row for row in payload["catalog"] if row["cost_class"] == "free"]
+                self.assertTrue(any(row["model_uid"] == "swe-2-max" for row in free_catalog))
+                self.assertTrue(all(not row["model_uid"].endswith("lightning") for row in free_catalog))
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
+
     def test_cost_ui_static_elements_exist(self) -> None:
         index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         self.assertIn('data-page="cost"', index_html)
         self.assertIn('id="page-cost"', index_html)
+        self.assertIn('id="cost-class-hero"', index_html)
         self.assertIn('id="cost-daily-table"', index_html)
         self.assertIn('id="cost-rate-table"', index_html)
         self.assertIn("renderCosts", app_js)
+        self.assertIn("costClassBadge", app_js)
         self.assertIn("/api/costs", app_js)
 
 

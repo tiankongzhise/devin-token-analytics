@@ -42,10 +42,11 @@
   </div>
 
   <div id="page-cost" class="page hidden">
+    <section class="cost-hero" id="cost-class-hero"></section>
     <section class="cards" id="cost-kpis"></section>
-    <section class="panel"><div class="panel-title"><h2>每日标准 API 成本折算</h2><span class="hint">本地自然日 · 按 Devin 官方定价折算，非实际账单</span></div><div class="table-wrap" id="cost-daily-table"></div><p class="muted">成本构成列为 输入/缓存读/缓存写/输出 四部分美元成本。标记 <em>含未定价</em> 的日期存在无官方定价的模型（如内部 compactor），其 token 不计入成本。</p></section>
+    <section class="panel"><div class="panel-title"><h2>每日标准 API 成本折算</h2><span class="hint">本地自然日 · Free 与 Usage 分列 · 按 Devin 官方定价折算，非实际账单</span></div><div class="table-wrap" id="cost-daily-table"></div><p class="muted">成本构成列为 输入/缓存读/缓存写/输出 四部分美元成本（Free 与 Usage 合计口径）。标记 <em>含未定价</em> 的日期存在无官方定价的模型（如内部 compactor），其 token 不计入成本。</p></section>
     <section class="panel"><div class="panel-title"><h2>日 × 模型明细</h2><span class="hint">每个自然日内各模型的成本拆分</span></div><div class="table-wrap" id="cost-daily-model-table"></div></section>
-    <section class="panel"><div class="panel-title"><h2>模型汇总（全部已导入历史）</h2><span class="hint">按标准成本降序</span></div><div class="table-wrap" id="cost-model-table"></div></section>
+    <section class="panel"><div class="panel-title"><h2>模型汇总（全部已导入历史）</h2><span class="hint">按 Free / Usage / 未定价分组，组内按标准成本降序</span></div><div class="table-wrap" id="cost-model-table"></div></section>
     <section class="panel"><div class="panel-title"><h2>定价依据</h2><span class="hint" id="cost-pricing-meta"></span></div><div class="table-wrap" id="cost-rate-table"></div><details class="catalog-details"><summary>Devin 支持模型的完整官方定价目录（不含 fusion 组合）</summary><div class="table-wrap" id="cost-catalog-table"></div></details><div id="cost-rules"></div></section>
   </div>
 

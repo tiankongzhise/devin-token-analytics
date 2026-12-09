@@ -545,38 +545,99 @@ function costPartsCell(row) {
   return `<span class="muted">入</span>${fmtUsd(row.input_cost_usd)} <span class="muted">读</span>${fmtUsd(row.cache_read_cost_usd)} <span class="muted">写</span>${fmtUsd(row.cache_write_cost_usd)} <span class="muted">出</span>${fmtUsd(row.output_cost_usd)}`;
 }
 
+function costClassBadge(cls) {
+  return {
+    free: '<span class="badge badge-free">Free</span>',
+    usage: '<span class="badge badge-usage">Usage</span>',
+    unpriced: '<span class="badge badge-unpriced">未定价</span>',
+  }[cls] || '<span class="badge">—</span>';
+}
+
+function usdText(value) {
+  return fmtUsd(value ?? 0).replace(/<[^>]+>/g, '');
+}
+
+function classSplitSub(classes) {
+  const free = (classes || {}).free || {};
+  const usage = (classes || {}).usage || {};
+  return `Free ${usdText(free.total_cost_usd)} · Usage ${usdText(usage.total_cost_usd)}`;
+}
+
+function emptyClassSplit() {
+  return { total_cost_usd: 0, generations: 0, total_tokens: 0 };
+}
+
+function sumClassSplit(rows, cls) {
+  const acc = emptyClassSplit();
+  for (const row of rows) {
+    const bucket = ((row.classes || {})[cls]) || {};
+    acc.total_cost_usd += bucket.total_cost_usd || 0;
+    acc.generations += bucket.generations || 0;
+    acc.total_tokens += bucket.total_tokens || 0;
+  }
+  return acc;
+}
+
 function renderCosts() {
   const costs = state.costs;
   if (!costs) return;
   const daily = costs.daily || [];
   const byModel = costs.by_model || [];
+  const classTotals = costs.class_totals || {};
+  const freeTotal = classTotals.free || emptyClassSplit();
+  const usageTotal = classTotals.usage || emptyClassSplit();
+  const unpricedTotal = classTotals.unpriced || emptyClassSplit();
+
+  $('cost-class-hero').innerHTML = [
+    `<div class="hero-panel hero-free"><div class="hero-label">Free 模型用量折算</div>` +
+    `<div class="hero-value">${fmtUsd(freeTotal.total_cost_usd)}</div>` +
+    `<div class="hero-sub">swe-2 / swe-2.1 等官方目录标记 Free 的变体 · 按折扣价/标准价折算</div>` +
+    `<div class="hero-stats">${fmtInt(freeTotal.generations)} gen · ${fmtTok(freeTotal.total_tokens)} total tokens</div></div>`,
+    `<div class="hero-panel hero-usage"><div class="hero-label">Usage 计费模型用量折算</div>` +
+    `<div class="hero-value">${fmtUsd(usageTotal.total_cost_usd)}</div>` +
+    `<div class="hero-sub">Claude / Gemini / GPT 等计费模型及 lightning 速度档 · 按官方标价折算</div>` +
+    `<div class="hero-stats">${fmtInt(usageTotal.generations)} gen · ${fmtTok(usageTotal.total_tokens)} total tokens</div></div>`,
+    `<div class="hero-panel hero-unpriced"><div class="hero-label">未定价（不计入折算）</div>` +
+    `<div class="hero-value hero-value-small">${esc((costs.unpriced_models || []).join(', ') || '无')}</div>` +
+    `<div class="hero-sub">无官方定价的内部模型，token 不参与折算</div>` +
+    `<div class="hero-stats">${fmtInt(unpricedTotal.generations)} gen · ${fmtTok(unpricedTotal.total_tokens)} total tokens</div></div>`,
+  ].join('');
 
   const todayKey = localDateKey(0);
   const yesterdayKey = localDateKey(-1);
   const weekStartKey = localDateKey(-6);
   const byDate = Object.fromEntries(daily.map((row) => [row.date, row]));
-  const todayCost = (byDate[todayKey] || {}).total_cost_usd;
-  const yesterdayCost = (byDate[yesterdayKey] || {}).total_cost_usd;
-  const trailing7 = daily.filter((row) => row.date >= weekStartKey && row.date <= todayKey)
-    .reduce((sum, row) => sum + (row.total_cost_usd || 0), 0);
+  const todayRow = byDate[todayKey] || {};
+  const yesterdayRow = byDate[yesterdayKey] || {};
+  const trailing7Rows = daily.filter((row) => row.date >= weekStartKey && row.date <= todayKey);
+  const trailing7 = trailing7Rows.reduce((sum, row) => sum + (row.total_cost_usd || 0), 0);
+  const trailing7Split = {
+    free: sumClassSplit(trailing7Rows, 'free'),
+    usage: sumClassSplit(trailing7Rows, 'usage'),
+  };
   const unpriced = costs.unpriced_models || [];
   $('cost-kpis').innerHTML = [
-    card('今日折算成本', fmtUsd(todayCost ?? 0).replace(/<[^>]+>/g, ''), todayKey),
-    card('昨日折算成本', fmtUsd(yesterdayCost ?? 0).replace(/<[^>]+>/g, ''), yesterdayKey),
-    card('近 7 天折算成本', fmtUsd(trailing7).replace(/<[^>]+>/g, ''), `${weekStartKey} → ${todayKey}`),
-    card('全部历史折算成本', fmtUsd(costs.total_cost_usd).replace(/<[^>]+>/g, ''), `${daily.length} 个有用量自然日`),
+    card('今日折算成本', usdText(todayRow.total_cost_usd), `${todayKey} · ${classSplitSub(todayRow.classes)}`),
+    card('昨日折算成本', usdText(yesterdayRow.total_cost_usd), `${yesterdayKey} · ${classSplitSub(yesterdayRow.classes)}`),
+    card('近 7 天折算成本', usdText(trailing7), `${weekStartKey} → ${todayKey} · ${classSplitSub(trailing7Split)}`),
+    card('全部历史折算成本', usdText(costs.total_cost_usd), `${daily.length} 个有用量自然日 · ${classSplitSub(classTotals)}`),
     card('未定价模型', unpriced.length ? unpriced.join(', ') : '无', unpriced.length ? '其 token 不计入成本' : '全部模型均有官方定价', unpriced.length ? 'warn' : ''),
   ].join('');
 
-  const dailyRows = daily.map((row) => [
-    row.date,
-    fmtUsd(row.total_cost_usd),
-    costPartsCell(row),
-    fmtInt(row.generations),
-    fmtTok(row.total_tokens),
-    row.has_unpriced ? '<span class="negative">含未定价</span>' : '否',
-  ]);
-  table($('cost-daily-table'), ['日期', '折算成本', '成本构成（入/读/写/出）', 'gen', 'total tokens', '含未定价模型'], dailyRows, '无用量数据');
+  const dailyRows = daily.map((row) => {
+    const classes = row.classes || {};
+    return [
+      row.date,
+      fmtUsd((classes.free || {}).total_cost_usd || 0),
+      fmtUsd((classes.usage || {}).total_cost_usd || 0),
+      fmtUsd(row.total_cost_usd),
+      costPartsCell(row),
+      fmtInt(row.generations),
+      fmtTok(row.total_tokens),
+      row.has_unpriced ? '<span class="negative">含未定价</span>' : '否',
+    ];
+  });
+  table($('cost-daily-table'), ['日期', 'Free 折算', 'Usage 折算', '合计折算', '成本构成（入/读/写/出）', 'gen', 'total tokens', '含未定价模型'], dailyRows, '无用量数据');
 
   const dayModelRows = [];
   for (const day of daily) {
@@ -584,6 +645,7 @@ function renderCosts() {
       dayModelRows.push([
         day.date,
         modelRow.model,
+        costClassBadge(modelRow.cost_class),
         modelRow.priced ? fmtUsd(modelRow.total_cost_usd) : '<span class="muted">未定价</span>',
         costPartsCell(modelRow),
         fmtInt(modelRow.generations),
@@ -591,13 +653,14 @@ function renderCosts() {
       ]);
     }
   }
-  table($('cost-daily-model-table'), ['日期', '模型', '折算成本', '成本构成（入/读/写/出）', 'gen', 'total tokens'], dayModelRows, '无用量数据');
+  table($('cost-daily-model-table'), ['日期', '模型', '类别', '折算成本', '成本构成（入/读/写/出）', 'gen', 'total tokens'], dayModelRows, '无用量数据');
 
   const modelRows = byModel.map((row) => {
     const card_ = row.rate_card || {};
     const approx = costApproxLabel(card_.approximation);
     return [
       row.model,
+      costClassBadge(row.cost_class),
       row.priced ? fmtUsd(row.total_cost_usd) : '<span class="muted">未定价</span>',
       costPartsCell(row),
       fmtTok(row.input_tokens),
@@ -608,13 +671,14 @@ function renderCosts() {
       approx || (row.cache_write_unpriced_tokens ? `<span class="muted">缓存写 ${fmtInt(row.cache_write_unpriced_tokens)} tok 无官方价未计</span>` : ''),
     ];
   });
-  table($('cost-model-table'), ['模型', '折算成本', '成本构成（入/读/写/出）', '输入 tok', '缓存读 tok', '缓存写 tok', '输出 tok', 'gen', '备注'], modelRows, '无用量数据');
+  table($('cost-model-table'), ['模型', '类别', '折算成本', '成本构成（入/读/写/出）', '输入 tok', '缓存读 tok', '缓存写 tok', '输出 tok', 'gen', '备注'], modelRows, '无用量数据');
 
   const rateRows = byModel.filter((row) => row.rate_card).map((row) => {
     const card_ = row.rate_card;
     const approx = costApproxLabel(card_.approximation);
     return [
       row.model,
+      costClassBadge(card_.cost_class),
       fmtRate(card_.input_per_million),
       fmtRate(card_.cache_read_per_million),
       fmtRate(card_.cache_write_per_million),
@@ -622,17 +686,18 @@ function renderCosts() {
       costSourceLabel(card_.source) + (card_.rate_uid !== card_.model_uid ? `（按 ${esc(card_.rate_uid)}）` : '') + (approx ? ` · ${esc(approx)}` : ''),
     ];
   });
-  table($('cost-rate-table'), ['模型', '输入 $/1M', '缓存读 $/1M', '缓存写 $/1M', '输出 $/1M', '定价依据'], rateRows, '无定价数据');
+  table($('cost-rate-table'), ['模型', '类别', '输入 $/1M', '缓存读 $/1M', '缓存写 $/1M', '输出 $/1M', '定价依据'], rateRows, '无定价数据');
 
   const catalogRows = (costs.catalog || []).map((row) => [
     row.model_uid,
+    costClassBadge(row.cost_class) + `<span class="muted tier-label">${esc(row.cost_tier || '无 tier')}</span>`,
     fmtRate(row.input_per_million),
     fmtRate(row.cache_read_per_million),
     fmtRate(row.cache_write_per_million),
     fmtRate(row.output_per_million),
     costSourceLabel(row.source),
   ]);
-  table($('cost-catalog-table'), ['模型', '输入 $/1M', '缓存读 $/1M', '缓存写 $/1M', '输出 $/1M', '定价来源'], catalogRows, '无定价目录');
+  table($('cost-catalog-table'), ['模型', '类别 / tier', '输入 $/1M', '缓存读 $/1M', '缓存写 $/1M', '输出 $/1M', '定价来源'], catalogRows, '无定价目录');
 
   const meta = costs.pricing_meta || {};
   $('cost-pricing-meta').textContent = `快照生成 ${meta.generated_on || '—'} · 文档表 ${meta.docs_table_date || '—'} · 来源：devin models list（账号级）+ docs.devin.ai/desktop/models`;

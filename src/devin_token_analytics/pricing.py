@@ -18,10 +18,10 @@ and task-based metering are invisible to local data.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from .pricing_data import MODEL_RATES, RATE_SOURCES, SNAPSHOT_META
+from .pricing_data import MODEL_COST_TIERS, MODEL_RATES, RATE_SOURCES, SNAPSHOT_META
 from .timeutil import epoch_to_local
 
 # Serving-speed markers in Devin model uids. Fallback resolution prefers
@@ -83,7 +83,15 @@ class RateCard:
     cache_write: float | None
     output: float | None
     source: str
+    cost_tier: str | None = None
     approximation: str | None = None
+
+    @property
+    def cost_class(self) -> str:
+        """Billing class of the variant: 'free' when the account catalog marks
+        it Free, otherwise 'usage'. Tier-less priced models count as usage
+        because every free variant in the official catalog carries the tier."""
+        return "free" if self.cost_tier == "Free" else "usage"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +102,8 @@ class RateCard:
             "cache_write_per_million": self.cache_write,
             "output_per_million": self.output,
             "source": self.source,
+            "cost_tier": self.cost_tier,
+            "cost_class": self.cost_class,
             "approximation": self.approximation,
         }
 
@@ -110,6 +120,7 @@ def _rate_card(uid: str, rate_uid: str, approximation: str | None = None) -> Rat
         cache_write=rates[2],
         output=rates[3],
         source=RATE_SOURCES.get(rate_uid, "unknown"),
+        cost_tier=MODEL_COST_TIERS.get(rate_uid),
         approximation=approximation,
     )
 
@@ -153,7 +164,10 @@ def _family_fallback(uid: str, probe: str) -> RateCard | None:
     while a genuinely unknown family — 'claude-opus-6-0-high', 'kimi-k2-8' —
     stays unpriced instead of borrowing a neighbouring family's rate. Within
     the family, same-speed variants are preferred because fast/priority/
-    lightning tiers bill differently.
+    lightning tiers bill differently. A speed-marked probe never inherits a
+    Free tier from a standard sibling: every free variant in the official
+    catalog is standard-speed, so a lightning/fast/priority variant without a
+    same-speed sibling in the snapshot is conservatively treated as billable.
     """
     wanted_speed = _speed_class(probe)
     for stem in _FAMILY_STEMS:
@@ -165,8 +179,15 @@ def _family_fallback(uid: str, probe: str) -> RateCard | None:
         for pool in (same_speed, standard, members):
             if pool:
                 card = _rate_card(uid, pool[0], approximation="family-base-rate")
-                if card is not None:
-                    return card
+                if card is None:
+                    continue
+                if (
+                    wanted_speed is not None
+                    and _speed_class(pool[0]) != wanted_speed
+                    and card.cost_tier == "Free"
+                ):
+                    card = replace(card, cost_tier=None)
+                return card
     return None
 
 
@@ -180,6 +201,7 @@ class CostBreakdown:
     output_cost: float = 0.0
     total_cost: float = 0.0
     priced: bool = True
+    cost_class: str = "unpriced"
     cache_write_unpriced_tokens: int = 0
 
     def as_dict(self) -> dict[str, Any]:
@@ -190,6 +212,7 @@ class CostBreakdown:
             "output_cost_usd": round(self.output_cost, 6),
             "total_cost_usd": round(self.total_cost, 6),
             "priced": self.priced,
+            "cost_class": self.cost_class,
             "cache_write_unpriced_tokens": self.cache_write_unpriced_tokens,
         }
 
@@ -212,7 +235,7 @@ def cost_for_usage(
     """
     card = lookup_rate_card(model_uid)
     if card is None:
-        return CostBreakdown(priced=False)
+        return CostBreakdown(priced=False, cost_class="unpriced")
 
     inp = max(int(input_tokens or 0), 0)
     out = max(int(output_tokens or 0), 0)
@@ -236,6 +259,7 @@ def cost_for_usage(
         output_cost=output_cost,
         total_cost=input_cost + cache_read_cost + cache_write_cost + output_cost,
         priced=True,
+        cost_class=card.cost_class,
         cache_write_unpriced_tokens=cache_write_unpriced,
     )
 
@@ -245,12 +269,17 @@ def pricing_metadata() -> dict[str, Any]:
     return {
         **SNAPSHOT_META,
         "rules": [
+            "Free / Usage 拆分按账号级 devin models list 目录中的 cost_tier 分类：标记 Free 的变体"
+            "（快照生成时为 swe-2 / swe-2.1 / swe-2-flash 的非 lightning 变体）归入 Free，其余计费模型归入 Usage；"
+            "lightning/fast/priority 速度档即使在 swe 家族也始终计费。分类反映快照生成时的账号目录，"
+            "历史期间免费状态的变化（如促销开始/结束）无法在本地数据中还原。",
             "长期免费的 swe-2 / swe-2.1 非 lightning 变体按官方折扣价 $0.50/$2.50/$0.05（输入/输出/缓存读，每 1M）折算；"
             "它们在 Devin Desktop/CLI 长期免费，折扣价是最接近的标准成本口径，list price 会高估。",
             "其余模型按 Devin 官方定价折算（账号级 devin models list 为最新来源，docs.devin.ai 定价表补充缓存写价格），"
             "不再回退到厂商 API 标价。",
             "缓存写按短时长档计价（如 Anthropic 5 分钟写入档）；官方未公布缓存写价格的模型，其缓存写 token 不计价并单独标记。",
             "fusion 变体按 lead 模型费率整体折算（sidekick 无法在本地指标中区分），属于高估方向的近似。",
+            "compactor 等无官方定价的内部模型既不属于 Free 也不属于 Usage，其 token 不参与折算。",
             "这是标准 API 成本折算，不是账号实际账单：quota、免费推广、ACU 合同与按任务计价在本地数据中不可见。",
         ],
     }
@@ -264,6 +293,41 @@ def _empty_cost() -> dict[str, float]:
         "output_cost_usd": 0.0,
         "total_cost_usd": 0.0,
     }
+
+
+_COST_KEYS = ("input_cost_usd", "cache_read_cost_usd", "cache_write_cost_usd", "output_cost_usd", "total_cost_usd")
+
+# Billing classes usage is split into. 'free' variants are the ones the account
+# catalog marks Free (swe-2 / swe-2.1 / swe-2-flash non-lightning at snapshot
+# time); 'usage' is everything billable; 'unpriced' covers models with no
+# official rate at all (internal compactor), whose tokens convert to no cost.
+COST_CLASSES = ("free", "usage", "unpriced")
+
+
+def _empty_class_bucket() -> dict[str, Any]:
+    return {
+        **_empty_cost(),
+        "generations": 0,
+        "total_tokens": 0,
+    }
+
+
+def _new_class_buckets() -> dict[str, dict[str, Any]]:
+    return {cls: _empty_class_bucket() for cls in COST_CLASSES}
+
+
+def _accumulate_class_bucket(bucket: dict[str, Any], cost_d: dict[str, Any], generations: int, total_tokens: int) -> None:
+    for key in _COST_KEYS:
+        bucket[key] += cost_d[key]
+    bucket["generations"] += generations
+    bucket["total_tokens"] += total_tokens
+
+
+def _round_class_buckets(classes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    for bucket in classes.values():
+        for key in _COST_KEYS:
+            bucket[key] = round(bucket[key], 6)
+    return classes
 
 
 def build_cost_analysis(conn: Any) -> dict[str, Any]:
@@ -308,6 +372,8 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
     models: dict[str, dict[str, Any]] = {}
     unpriced_models: set[str] = set()
 
+    class_totals = _new_class_buckets()
+
     for (day, model), bucket in sorted(buckets.items(), key=lambda item: (item[0][0], item[0][1]), reverse=True):
         inp = bucket["input"]
         out = bucket["output"]
@@ -315,6 +381,7 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
         cc = bucket["cache_creation"]
         cost = cost_for_usage(model, inp, out, crd, cc)
         cost_d = cost.as_dict()
+        cls = cost.cost_class
         if not cost.priced:
             unpriced_models.add(model)
 
@@ -328,11 +395,14 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
                 "total_tokens": 0,
                 "models": [],
                 "has_unpriced": False,
+                "classes": _new_class_buckets(),
             },
         )
         day_entry["generations"] += bucket["generations"]
         day_entry["total_tokens"] += bucket["total"]
         day_entry["has_unpriced"] = day_entry["has_unpriced"] or not cost.priced
+        _accumulate_class_bucket(day_entry["classes"][cls], cost_d, bucket["generations"], bucket["total"])
+        _accumulate_class_bucket(class_totals[cls], cost_d, bucket["generations"], bucket["total"])
 
         model_entry = models.setdefault(
             model,
@@ -346,6 +416,7 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
                 "cache_creation_tokens": 0,
                 "total_tokens": 0,
                 "priced": cost.priced,
+                "cost_class": cls,
                 "cache_write_unpriced_tokens": 0,
             },
         )
@@ -357,7 +428,7 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
         model_entry["total_tokens"] += bucket["total"]
         model_entry["cache_write_unpriced_tokens"] += cost.cache_write_unpriced_tokens
 
-        for key in ("input_cost_usd", "cache_read_cost_usd", "cache_write_cost_usd", "output_cost_usd", "total_cost_usd"):
+        for key in _COST_KEYS:
             day_entry[key] += cost_d[key]
             model_entry[key] += cost_d[key]
         if cost.priced:
@@ -373,19 +444,25 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
         )
 
     for day_entry in days.values():
-        for key in ("input_cost_usd", "cache_read_cost_usd", "cache_write_cost_usd", "output_cost_usd", "total_cost_usd", "priced_cost_usd"):
+        for key in (*_COST_KEYS, "priced_cost_usd"):
             day_entry[key] = round(day_entry[key], 6)
         day_entry["models"].sort(key=lambda item: item["total_cost_usd"], reverse=True)
+        _round_class_buckets(day_entry["classes"])
 
-    model_rows = sorted(models.values(), key=lambda item: item["total_cost_usd"], reverse=True)
+    class_rank = {"free": 0, "usage": 1, "unpriced": 2}
+    model_rows = sorted(
+        models.values(),
+        key=lambda item: (class_rank.get(item["cost_class"], 3), -item["total_cost_usd"]),
+    )
     for model_entry in model_rows:
-        for key in ("input_cost_usd", "cache_read_cost_usd", "cache_write_cost_usd", "output_cost_usd", "total_cost_usd"):
+        for key in _COST_KEYS:
             model_entry[key] = round(model_entry[key], 6)
         card = lookup_rate_card(model_entry["model"])
         model_entry["rate_card"] = card.as_dict() if card is not None else None
 
     daily_rows = sorted(days.values(), key=lambda item: item["date"], reverse=True)
     total_cost = round(sum(entry["total_cost_usd"] for entry in daily_rows), 6)
+    _round_class_buckets(class_totals)
 
     catalog = [
         {
@@ -395,6 +472,8 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
             "cache_write_per_million": rates[2],
             "output_per_million": rates[3],
             "source": RATE_SOURCES.get(uid, "unknown"),
+            "cost_tier": MODEL_COST_TIERS.get(uid),
+            "cost_class": "free" if MODEL_COST_TIERS.get(uid) == "Free" else "usage",
         }
         for uid, rates in sorted(MODEL_RATES.items())
     ]
@@ -405,5 +484,6 @@ def build_cost_analysis(conn: Any) -> dict[str, Any]:
         "by_model": model_rows,
         "unpriced_models": sorted(unpriced_models),
         "total_cost_usd": total_cost,
+        "class_totals": class_totals,
         "catalog": catalog,
     }
