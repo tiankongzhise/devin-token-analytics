@@ -83,7 +83,7 @@ uv run python scripts/webui_service.py stop
 uv run devin-tokens serve
 ```
 
-默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 设备/账号 / 周期分析 / 成本折算 / 限流分析 / 迁移包”六个页面；“同步数据”按钮会增量合并源数据库中截至上一完整分钟的 generation，并重算聚合与报告；“关闭服务”按钮会请求 localhost 后端优雅退出，适用于后台静默服务和前台服务，避免关闭浏览器标签页后遗留不可见进程。启用 PostgreSQL 后，前台 `serve` 或后台服务会同时运行异步同步 worker；“设备/账号”页展示待推送数、最近错误与拉取水位。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。Session Top 以用户可见标题显示，内部 session id 仅保留在 tooltip 与 API 字段中；标题映射是 loopback 请求下的运行时只读注释，不进入 SQLite 或报告。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。停机接口仅接受 loopback 客户端且要求内部确认头，降低被浏览器跨站请求误触发的风险。
+默认地址是 <http://127.0.0.1:8765/>。界面分为“总览 / 设备/账号 / 周期分析 / 成本折算 / 限流分析 / 迁移包”六个页面；“同步数据”按钮会增量合并源数据库中截至上一完整分钟的 generation，日志按文件大小/mtime/offset 增量扫描，且在没有新增事实、也没有跨天或 PostgreSQL 新事实导致聚合过期时会跳过聚合与报告重建；需要重建时使用 SQL 预聚合 + 单遍聚合的优化实现。顶部的“校对”按钮会手动同时运行保留的原 Python 聚合与优化实现，逐项比较后输出“一致通过”或“不一致异常”及差异位置。“关闭服务”按钮会请求 localhost 后端优雅退出，适用于后台静默服务和前台服务，避免关闭浏览器标签页后遗留不可见进程。启用 PostgreSQL 后，前台 `serve` 或后台服务会同时运行异步同步 worker；“设备/账号”页展示待推送数、最近错误与拉取水位。WebUI 使用原生 HTML/CSS/JavaScript，后端仅使用 Python 标准库；接口直接查询 `data/devin_tokens.sqlite`，不需要 CSV 或额外前端依赖。Session Top 以用户可见标题显示，内部 session id 仅保留在 tooltip 与 API 字段中；标题映射是 loopback 请求下的运行时只读注释，不进入 SQLite 或报告。可用 `--host` / `--port` 修改监听地址，默认只绑定 localhost。停机和校对接口仅接受 loopback 客户端且要求内部确认头，降低被浏览器跨站请求误触发的风险。
 
 ## 测试与验证
 

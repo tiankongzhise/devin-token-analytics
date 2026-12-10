@@ -357,6 +357,105 @@ def _log_files(log_dir: Path) -> list[Path]:
     )
 
 
+def _scan_log_lines(path: Path, lines: Iterable[tuple[int, str]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Scan one ordered log-line stream for the two quota error families."""
+    free_events: list[dict[str, Any]] = []
+    quota_events: list[dict[str, Any]] = []
+    pending: deque[dict[str, Any]] = deque()
+    recent_session_id = None
+    recent_session_line = -10_000
+
+    for line_number, line in lines:
+        session_match = _SESSION_RE.search(line)
+        if session_match:
+            recent_session_id = session_match.group(1)
+            recent_session_line = line_number
+            for event in pending:
+                if event.get("session_id") is None:
+                    event["session_id"] = recent_session_id
+                    break
+        for event in list(pending):
+            event["_lines_left"] -= 1
+            if event["_lines_left"] <= 0:
+                pending.remove(event)
+
+        is_free = _RATE_LIMIT_TEXT in line
+        is_quota = _USAGE_QUOTA_TEXT in line
+        if not (is_free or is_quota):
+            continue
+        ts_match = _TS_RE.search(line)
+        timestamp = parse_iso_utc(ts_match.group(1) if ts_match else None)
+        if timestamp is None:
+            continue
+        level = "ERROR" if " ERROR " in line else "WARN" if " WARN " in line else None
+        direct_session = _SESSION_RE.search(line)
+        session_id = direct_session.group(1) if direct_session else None
+        if session_id is None and recent_session_id is not None and 0 <= line_number - recent_session_line <= 6:
+            session_id = recent_session_id
+
+        if is_free:
+            if "Exhausted inference retries" in line:
+                event_type = "retry_exhausted"
+            elif "Transient inference error" in line:
+                event_type = "retry_warning"
+            elif "ACP: agent error" in line:
+                event_type = "acp_error"
+            elif "Sending error response" in line:
+                event_type = "rpc_error"
+            else:
+                event_type = "log_match"
+            message = _normalized_rate_message(line)
+            reset_at = _parse_reset(timestamp, line)
+            kind = "free_rate_limit"
+            extra = {
+                "reset_at_utc": iso_utc(reset_at),
+                "reset_at_epoch": utc_epoch(reset_at) if reset_at else None,
+                "reset_at_local": iso_local(reset_at) if reset_at else None,
+            }
+        else:
+            if "Title generation failed" in line:
+                event_type = "title_generation_error"
+            elif "ACP: agent error" in line:
+                event_type = "acp_error"
+            elif "Sending error response" in line:
+                event_type = "rpc_error"
+            else:
+                event_type = "log_match"
+            message = _normalized_quota_message(line)
+            quota_match = _USAGE_QUOTA_RE.search(line)
+            kind = "paid_usage_quota"
+            extra = {"quota_period": quota_match.group(1) if quota_match else "unknown"}
+
+        digest = hashlib.sha256(
+            f"{kind}|{path.name}|{line_number}|{iso_utc(timestamp)}|{event_type}|{message}".encode("utf-8")
+        ).hexdigest()[:32]
+        event = {
+            "event_key": digest,
+            "timestamp_utc": iso_utc(timestamp),
+            "timestamp_epoch": utc_epoch(timestamp),
+            "timestamp_local": iso_local(timestamp),
+            "level": level,
+            "event_type": event_type,
+            "session_id": session_id,
+            "message": message,
+            "source_file": str(path),
+            "line_number": line_number,
+            "_lines_left": 6,
+            **extra,
+        }
+        (free_events if is_free else quota_events).append(event)
+        pending.append(event)
+    return free_events, quota_events
+
+
+def _finish_log_event_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    unique: dict[str, dict[str, Any]] = {}
+    for event in rows:
+        event.pop("_lines_left", None)
+        unique.setdefault(event["event_key"], event)
+    return sorted(unique.values(), key=lambda row: (row["timestamp_epoch"], row["source_file"], row["line_number"]))
+
+
 def extract_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Scan Devin CLI logs for free-rate-limit and paid-quota errors.
 
@@ -369,101 +468,181 @@ def extract_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> tuple[list[di
     quota_events: list[dict[str, Any]] = []
 
     for path in _log_files(log_dir):
-        pending: deque[dict[str, Any]] = deque()
-        recent_session_id = None
-        recent_session_line = -10_000
         try:
-            for line_number, line in _iter_log_lines(path):
-                session_match = _SESSION_RE.search(line)
-                if session_match:
-                    recent_session_id = session_match.group(1)
-                    recent_session_line = line_number
-                    for event in pending:
-                        if event.get("session_id") is None:
-                            event["session_id"] = recent_session_id
-                            break
-                for event in list(pending):
-                    event["_lines_left"] -= 1
-                    if event["_lines_left"] <= 0:
-                        pending.remove(event)
-
-                is_free = _RATE_LIMIT_TEXT in line
-                is_quota = _USAGE_QUOTA_TEXT in line
-                if not (is_free or is_quota):
-                    continue
-                ts_match = _TS_RE.search(line)
-                timestamp = parse_iso_utc(ts_match.group(1) if ts_match else None)
-                if timestamp is None:
-                    continue
-                level = "ERROR" if " ERROR " in line else "WARN" if " WARN " in line else None
-                direct_session = _SESSION_RE.search(line)
-                session_id = direct_session.group(1) if direct_session else None
-                if session_id is None and recent_session_id is not None and 0 <= line_number - recent_session_line <= 6:
-                    session_id = recent_session_id
-
-                if is_free:
-                    if "Exhausted inference retries" in line:
-                        event_type = "retry_exhausted"
-                    elif "Transient inference error" in line:
-                        event_type = "retry_warning"
-                    elif "ACP: agent error" in line:
-                        event_type = "acp_error"
-                    elif "Sending error response" in line:
-                        event_type = "rpc_error"
-                    else:
-                        event_type = "log_match"
-                    message = _normalized_rate_message(line)
-                    reset_at = _parse_reset(timestamp, line)
-                    kind = "free_rate_limit"
-                    extra = {
-                        "reset_at_utc": iso_utc(reset_at),
-                        "reset_at_epoch": utc_epoch(reset_at) if reset_at else None,
-                        "reset_at_local": iso_local(reset_at) if reset_at else None,
-                    }
-                else:
-                    if "Title generation failed" in line:
-                        event_type = "title_generation_error"
-                    elif "ACP: agent error" in line:
-                        event_type = "acp_error"
-                    elif "Sending error response" in line:
-                        event_type = "rpc_error"
-                    else:
-                        event_type = "log_match"
-                    message = _normalized_quota_message(line)
-                    quota_match = _USAGE_QUOTA_RE.search(line)
-                    kind = "paid_usage_quota"
-                    extra = {"quota_period": quota_match.group(1) if quota_match else "unknown"}
-
-                digest = hashlib.sha256(
-                    f"{kind}|{path.name}|{line_number}|{iso_utc(timestamp)}|{event_type}|{message}".encode("utf-8")
-                ).hexdigest()[:32]
-                event = {
-                    "event_key": digest,
-                    "timestamp_utc": iso_utc(timestamp),
-                    "timestamp_epoch": utc_epoch(timestamp),
-                    "timestamp_local": iso_local(timestamp),
-                    "level": level,
-                    "event_type": event_type,
-                    "session_id": session_id,
-                    "message": message,
-                    "source_file": str(path),
-                    "line_number": line_number,
-                    "_lines_left": 6,
-                    **extra,
-                }
-                (free_events if is_free else quota_events).append(event)
-                pending.append(event)
+            free, quota = _scan_log_lines(path, _iter_log_lines(path))
         except (OSError, gzip.BadGzipFile):
             continue
+        free_events.extend(free)
+        quota_events.extend(quota)
 
-    def finish(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        unique: dict[str, dict[str, Any]] = {}
-        for event in rows:
-            event.pop("_lines_left", None)
-            unique.setdefault(event["event_key"], event)
-        return sorted(unique.values(), key=lambda row: (row["timestamp_epoch"], row["source_file"], row["line_number"]))
+    return _finish_log_event_rows(free_events), _finish_log_event_rows(quota_events)
 
-    return finish(free_events), finish(quota_events)
+
+def _scan_plain_log_incremental(
+    path: Path,
+    start_offset: int,
+    start_line_number: int,
+    keep_positions: int = 12,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Scan complete lines in a plain log from an exact byte/line checkpoint.
+
+    A trailing partial line is deliberately left for the next scan. Devin log
+    writes are line-oriented, so this avoids persisting an event parsed from a
+    half-written line while keeping line numbers stable across rotations.
+    """
+    positions: deque[tuple[int, int]] = deque(maxlen=max(1, int(keep_positions or 12)))
+    end_offset = start_offset
+    line_count = start_line_number - 1
+    lines_scanned = 0
+
+    def lines() -> Iterable[tuple[int, str]]:
+        nonlocal end_offset, line_count, lines_scanned
+        with path.open("rb") as handle:
+            handle.seek(start_offset)
+            number = start_line_number
+            while True:
+                line_start = handle.tell()
+                raw = handle.readline()
+                if not raw:
+                    end_offset = line_start
+                    break
+                if not raw.endswith(b"\n"):
+                    end_offset = line_start
+                    break
+                line_end = handle.tell()
+                positions.append((number, line_start))
+                end_offset = line_end
+                line_count = number
+                lines_scanned += 1
+                yield number, raw.decode("utf-8", errors="replace")
+                number += 1
+
+    free, quota = _scan_log_lines(path, lines())
+    return free, quota, {
+        "offset": end_offset,
+        "line_count": line_count,
+        "positions": [[number, offset] for number, offset in positions],
+        "lines_scanned": lines_scanned,
+    }
+
+
+def extract_limit_events_incremental(
+    log_dir: str | Path = DEFAULT_LOG_DIR,
+    previous_state: dict[str, Any] | None = None,
+    overlap_lines: int = 12,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, int]]:
+    """Scan only new or changed portions of Devin CLI logs.
+
+    ``previous_state`` is local SQLite metadata, not a privacy-bearing report
+    artifact. Unchanged files are skipped by size/mtime. Plain logs resume from
+    an exact byte+line checkpoint with a small overlap so the six-line session
+    attribution heuristic sees the same context as a full scan; compressed
+    rotated logs are treated as immutable and are rescanned only if their file
+    signature changes.
+    """
+    log_dir = Path(log_dir)
+    prior_state = previous_state if isinstance(previous_state, dict) else {}
+    prior_files = prior_state.get("files") if isinstance(prior_state.get("files"), dict) else {}
+    files_state: dict[str, Any] = {}
+    free_events: list[dict[str, Any]] = []
+    quota_events: list[dict[str, Any]] = []
+    stats = {
+        "log_files_total": 0,
+        "log_files_scanned": 0,
+        "log_files_skipped": 0,
+        "log_files_failed": 0,
+        "log_lines_scanned": 0,
+        "log_bytes_scanned": 0,
+    }
+
+    def counted(lines: Iterable[tuple[int, str]]) -> Iterable[tuple[int, str]]:
+        for item in lines:
+            stats["log_lines_scanned"] += 1
+            yield item
+
+    paths = _log_files(log_dir)
+    stats["log_files_total"] = len(paths)
+    for path in paths:
+        name = path.name
+        try:
+            stat = path.stat()
+        except OSError:
+            stats["log_files_failed"] += 1
+            continue
+        prior = prior_files.get(name) if isinstance(prior_files.get(name), dict) else None
+        try:
+            unchanged = (
+                prior is not None
+                and prior.get("size") is not None
+                and prior.get("mtime_ns") is not None
+                and int(prior["size"]) == stat.st_size
+                and int(prior["mtime_ns"]) == stat.st_mtime_ns
+            )
+        except (TypeError, ValueError):
+            unchanged = False
+        if unchanged:
+            stats["log_files_skipped"] += 1
+            files_state[name] = prior
+            continue
+
+        try:
+            if path.suffix == ".gz":
+                free, quota = _scan_log_lines(path, counted(_iter_log_lines(path)))
+                entry = {
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "compressed": True,
+                }
+                scanned_bytes = stat.st_size
+                scanned_lines = 0
+            else:
+                start_offset = 0
+                start_line_number = 1
+                if prior is not None and stat.st_size >= int(prior.get("offset") or 0):
+                    positions = prior.get("positions") if isinstance(prior.get("positions"), list) else []
+                    valid_positions = []
+                    for item in positions:
+                        if not isinstance(item, (list, tuple)) or len(item) != 2:
+                            continue
+                        try:
+                            valid_positions.append((int(item[0]), int(item[1])))
+                        except (TypeError, ValueError):
+                            continue
+                    if valid_positions:
+                        start_line_number, start_offset = valid_positions[0]
+                    else:
+                        start_offset = int(prior.get("offset") or 0)
+                        start_line_number = int(prior.get("line_count") or 0) + 1
+                free, quota, scan_state = _scan_plain_log_incremental(
+                    path,
+                    start_offset,
+                    start_line_number,
+                    keep_positions=max(1, int(overlap_lines or 12)),
+                )
+                entry = {
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "compressed": False,
+                    "offset": scan_state["offset"],
+                    "line_count": scan_state["line_count"],
+                    "positions": scan_state["positions"][-max(1, int(overlap_lines or 12)):],
+                }
+                scanned_bytes = max(0, stat.st_size - start_offset)
+                scanned_lines = scan_state["lines_scanned"]
+            files_state[name] = entry
+            stats["log_files_scanned"] += 1
+            stats["log_bytes_scanned"] += scanned_bytes
+            stats["log_lines_scanned"] += scanned_lines
+            free_events.extend(free)
+            quota_events.extend(quota)
+        except (OSError, gzip.BadGzipFile, UnicodeError, ValueError):
+            stats["log_files_failed"] += 1
+            continue
+
+    new_state = dict(prior_state)
+    new_state["version"] = 1
+    new_state["files"] = files_state
+    return _finish_log_event_rows(free_events), _finish_log_event_rows(quota_events), new_state, stats
 
 
 def extract_rate_limit_events(log_dir: str | Path = DEFAULT_LOG_DIR) -> list[dict[str, Any]]:

@@ -5,6 +5,8 @@ const SHUTDOWN_HEADER = 'X-Devin-Token-Analytics-Shutdown';
 const SHUTDOWN_HEADER_VALUE = 'confirmed';
 const PORTABLE_BUNDLE_HEADER = 'X-Devin-Token-Analytics-Portable-Bundle';
 const PORTABLE_BUNDLE_HEADER_VALUE = 'confirmed';
+const VERIFY_ANALYSIS_HEADER = 'X-Devin-Token-Analytics-Verify-Analysis';
+const VERIFY_ANALYSIS_HEADER_VALUE = 'confirmed';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -799,6 +801,7 @@ async function shutdownService() {
     status.textContent = '后台服务已关闭；当前页面只是浏览器中的静态副本，可以直接关闭标签页。';
     button.textContent = '服务已关闭';
     $('sync').disabled = true;
+    $('verify-analysis').disabled = true;
     $('refresh').disabled = true;
     $('portable-generate').disabled = true;
     return;
@@ -808,6 +811,52 @@ async function shutdownService() {
   status.textContent = `关闭失败：${requestError ? requestError.message : '服务仍在运行'}`;
   button.disabled = false;
   button.textContent = '关闭服务';
+}
+
+async function verifyAnalysis() {
+  const button = $('verify-analysis');
+  const status = $('status');
+  const resultBox = $('verify-result');
+  button.disabled = true;
+  button.textContent = '校对中…';
+  resultBox.className = 'verify-result';
+  resultBox.innerHTML = '正在同时运行原 Python 聚合与优化版 SQL 预聚合/单遍聚合，并逐项比较结果…';
+  status.className = 'status';
+  status.textContent = '正在校对分析结果…';
+  try {
+    const response = await fetch('/api/verify-analysis', {
+      method: 'POST',
+      headers: { [VERIFY_ANALYSIS_HEADER]: VERIFY_ANALYSIS_HEADER_VALUE },
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    const duration = payload.duration_ms || {};
+    const detail = `共校对 ${fmtInt(payload.tables_checked)} 张表 / ${fmtInt(payload.rows_checked)} 行；原 Python 聚合 ${fmtInt(duration.python_reference)} ms，优化版 ${fmtInt(duration.optimized)} ms。`;
+    if (payload.consistent) {
+      resultBox.className = 'verify-result ok';
+      resultBox.innerHTML = `<strong>一致通过</strong><div class="detail">${esc(detail)}</div>`;
+      status.className = 'status ok';
+      status.textContent = '校对完成：一致通过';
+    } else {
+      const items = (payload.mismatches || []).slice(0, 10).map((row) =>
+        `<li><code>${esc(row.path)}</code>：Python=<code>${esc(row.python_value)}</code>，优化版=<code>${esc(row.optimized_value)}</code></li>`
+      ).join('');
+      resultBox.className = 'verify-result error';
+      resultBox.innerHTML = `<strong>不一致异常</strong><div class="detail">${esc(detail)} 检出 ${fmtInt(payload.mismatch_count)} 处差异${(payload.mismatch_count || 0) > 10 ? '（仅显示前 10 处）' : ''}。</div><ul>${items}</ul>`;
+      status.className = 'status error';
+      status.textContent = `校对完成：不一致异常（${fmtInt(payload.mismatch_count)} 处差异）`;
+    }
+  } catch (error) {
+    resultBox.className = 'verify-result error';
+    resultBox.innerHTML = `<strong>校对执行失败</strong><div class="detail">${esc(error.message)}</div>`;
+    status.className = 'status error';
+    status.textContent = `校对失败：${error.message}`;
+  } finally {
+    if (!state.serverStopped) {
+      button.disabled = false;
+      button.textContent = '校对';
+    }
+  }
 }
 
 async function syncData() {
@@ -822,7 +871,8 @@ async function syncData() {
     const payload = await response.json();
     if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     status.className = 'status ok';
-    status.textContent = `同步完成：新增 ${fmtInt(payload.inserted_usage_rows)} 条 generation，截止 ${shortTime(payload.cutoff_inclusive_local || payload.cutoff_local)}`;
+    const analysisText = payload.analysis_rebuilt ? '分析已重建' : '分析已是最新';
+    status.textContent = `同步完成：新增 ${fmtInt(payload.inserted_usage_rows)} 条 generation，截止 ${shortTime(payload.cutoff_inclusive_local || payload.cutoff_local)}；${analysisText}`;
     await load();
   } catch (error) {
     status.className = 'status error';
@@ -920,6 +970,7 @@ async function generatePortableBundle(event) {
 
 $('refresh').addEventListener('click', load);
 $('sync').addEventListener('click', syncData);
+$('verify-analysis').addEventListener('click', verifyAnalysis);
 $('shutdown').addEventListener('click', shutdownService);
 $('time-mode').addEventListener('click', () => {
   state.timeMode = state.timeMode === 'local' ? 'utc' : 'local';

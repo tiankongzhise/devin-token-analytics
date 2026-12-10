@@ -9,7 +9,9 @@
 | `config.py` | CLI/环境变量/本地忽略配置文件解析；PostgreSQL DSN 不进入仓库 |
 | `db.py` | SQLite schema、additive migration、设备作用域导入替换、outbox 队列、聚合表替换 |
 | `pgsql_sync.py` | PostgreSQL 只读 schema readiness 检查、显式 opt-in DDL migration、幂等 upsert 推送、水位/overlap 拉取、周期全 key 对账、后台 worker |
-| `analyze.py` | token 汇总、scope、设备/账号/项目/模型/session、period、bucket、同环比；限额窗口按服务端账号维度分组（同一账号跨设备共享） |
+| `analyze.py` | 原 Python 聚合参考实现：token 汇总、scope、设备/账号/项目/模型/session、period、bucket、同环比；限额窗口按服务端账号维度分组（同一账号跨设备共享）；保留为人工校对基准 |
+| `analyze_fast.py` | 生产分析实现：事件一次性规范化、维度汇总单遍聚合、分钟/小时/项目分钟 bucket 由 SQLite 预聚合 additive metrics 后在 Python 内补齐分位数；输出契约与 `analyze.py` 保持一致 |
+| `analysis_check.py` | 手动一致性校对：同一 reference time 下运行原 Python 聚合与优化实现，递归比较全部分析表/context，返回“一致通过”或“不一致异常”及差异路径 |
 | `pricing.py` + `pricing_data.py` | 标准 API 成本折算：Devin 官方定价快照（`scripts/generate_pricing_snapshot.py` 生成，含费率与 cost_tier 计费类别）、模型费率解析（精确/fusion lead/家族回退，类别随解析继承）、按日×模型查询时成本聚合并按 free/usage/unpriced 拆分；不写派生表 |
 | `report.py` | 中文 Markdown 报告 |
 | `cli.py` | `import` / `analyze` / `report` / `sync` / `all` / `serve` 编排 |
@@ -39,7 +41,7 @@ SQLite facts + sync_outbox ──push/pull──▶ PostgreSQL exchange schema
 usage/rate/quota facts ◀────other devices' immutable replicated facts
         │
         ▼
-analyze.py（设备/账号维度纳入所有聚合；限额窗口按 account 分组以匹配共享限额）
+analyze_fast.py（设备/账号维度纳入所有聚合；限额窗口按 account 分组以匹配共享限额；analyze.py 保留为校对基准）
         │
         ▼
 summary_* / usage_* / period_comparisons / rate_limit_recovery / usage_quota_windows
@@ -64,6 +66,8 @@ reports/devin_token_report.md + localhost WebUI
 
 全量 `import` 只替换 `device_id` 等于本机设备的事实；已经从 PostgreSQL 拉取的其他设备事实保持不动。新写入的本机事实在同一 SQLite transaction 内进入 `sync_outbox`。聚合表仍是可重建 derived data；`import_runs` 追加审计记录。
 
+WebUI `/api/sync` 与全量 `import` 不同：usage extraction 从本机已导入的最大 `first_row_id` 回退固定 overlap 后扫描，只合并截至上一完整分钟的缺失 `event_key`；日志扫描状态保存在本地 `sync_meta.log_scan_state`，未变化的 `.log`/`.log.gz` 按 size/mtime 跳过，活跃普通日志从 byte offset+line number checkpoint 附近带少量 overlap 续扫，压缩轮换日志视为不可变且签名变化时才重扫。`sync_meta` 还记录 `analysis_dirty` 与 `analysis_local_date`：只有新事实、维度/episode 变化、PostgreSQL 拉入真实变化、首次/缺失聚合或跨过本机自然日边界时才重建分析表和报告；否则同步只追加 `import_runs` 审计并跳过 derived rebuild。分析重建使用 `analyze_fast.py`；原 `analyze.py` 不参与常态路径，专供 `/api/verify-analysis` 人工校对。
+
 ## PostgreSQL 双向最终一致
 
 PostgreSQL 不是同步写入依赖；本机 SQLite 永远先成功落盘。同步协议只包含不可变事实与维度元数据的 upsert，不传播删除：
@@ -72,7 +76,7 @@ PostgreSQL 不是同步写入依赖；本机 SQLite 永远先成功落盘。同�
 2. 推送端在中心 schema 中执行 `INSERT ... ON CONFLICT DO UPDATE`，中心 `sync_seq` 来自共享 sequence；PostgreSQL 连接必须启用 autocommit，只有每个 upsert batch 的 `conn.transaction()` 是显式事务，避免 readiness SELECT 留下隐式外层事务而把推送降级成不会提交的 savepoint；只有连接在 batch 结束后回到 idle 才允许删除对应 outbox，否则保留并重试；
 3. 拉取端保存 `pg_last_pull_seq`，按表拉取大于水位的行，并回退 `pull_overlap_seq` 条作为 overlap，缓解 sequence 分配顺序与事务可见性不完全一致的问题；
 4. 首次拉取或显式 `--full-pg-sync` 会全 key 对账；默认按 `DEVIN_TOKENS_PG_SYNC_FULL_RECONCILE_SECONDS` 周期对账。对账只补缺/重发，不删除任何一侧数据；
-5. 被拉取的远端行不会重新进入 outbox，避免复制风暴；只有本机新观察到的事实才会上行；
+5. 被拉取的远端行不会重新进入 outbox，避免复制风暴；只有本机新观察到的事实才会上行。拉取端按候选 key 精确比对现有行，完全相同的 overlap 行不会重写 SQLite、不会触发 episode rebuild，也不会把分析标脏；只有新增或真实变化的行才 upsert 并标记 `analysis_dirty`；
 6. 网络、权限或 PostgreSQL 故障会把脱敏错误写入 `sync_meta` 并保留 outbox，本地 import/analyze/report/WebUI 继续可用。
 
 PostgreSQL 权限分为人工初始化和运行时同步两层。`scripts/pgsql/01_cluster_init.sql` 与 `scripts/pgsql/02_project_privileges.sql` 只由管理员手动执行，采用正向授权，不做批量权限撤销，也不打开或修改其他数据库；应用代码不读取这些 SQL。日常 DSN 应对应运行时账号，只需要复制表 `SELECT/INSERT/UPDATE` 与 sequence `USAGE`，没有 DDL 或 `DELETE` 授权。`sync` 默认只做只读 schema readiness 检查；只有显式传入 `--pg-manage-schema` 时，才会用 migration/admin DSN 执行 additive DDL。详细操作步骤和严格跨库隔离边界见 `docs/POSTGRESQL_SETUP.md`。
@@ -90,6 +94,8 @@ PostgreSQL 权限分为人工初始化和运行时同步两层。`scripts/pgsql/
 ## WebUI
 
 `serve` 默认只绑定 `127.0.0.1`。`/api/dashboard` 每次请求直接查询 SQLite，因此 WebUI 不需要复制一份 JSON 数据，也不会引入 CSV。静态前端无外部 CDN 依赖。配置 PostgreSQL 时，`serve` 同时启动 daemon sync worker；`/api/sync` 在完成本机增量合并后唤醒该 worker，而不是在 HTTP 请求内长时间等待远端数据库。设备/账号页展示聚合、pending outbox、最近同步错误和拉取水位。
+
+`POST /api/verify-analysis` 是顶部「校对」按钮使用的手动验证接口，仅接受 loopback 客户端，并要求 `X-Devin-Token-Analytics-Verify-Analysis: confirmed` 自定义头，避免被浏览器跨站请求误触发成 CPU 密集型任务。它在同一固定 reference epoch 下完整运行 `analyze.py` 原 Python 参考聚合和 `analyze_fast.py` 优化聚合，递归比较全部 17 张分析表及 scope/context；响应 `consistent/status/message`、两种实现耗时、行数和最多前 30 条差异路径/值。前端把结果显式渲染为「一致通过」或「不一致异常」。该接口只读 SQLite，不更新分析表、报告或同步状态，因此执行较慢但不会影响常态增量同步路径。
 
 `/api/costs` 支撑「成本折算」页：它在查询时从 `usage_events` 按 `finished_at_epoch`（分析设备本地时区换算的自然日，与 `usage_daily` 同口径）× `generation_model` 聚合 token 量，再用 `pricing.py` 的官方定价快照折算美元成本。定价快照是嵌入仓库的生成产物（来源：`devin models list --format json` 账号级实时价与 cost_tier + docs.devin.ai/desktop/models 文档表缓存写价），不依赖运行时网络或 Devin CLI 可用性；长期免费的 swe-2/swe-2.1 非 lightning 变体固定按官方折扣价折算，缓存写按短时长档计费，无官方定价的模型（如 compactor）标记为未定价且其 token 不计入成本。成本同时按计费类别拆成 free / usage / unpriced 三桶：分类依据快照内嵌的 `MODEL_COST_TIERS`（账号目录 cost_tier，Free 变体归入 free，其余计费模型归入 usage），按日、按模型和总计三个维度都给出分列合计；fusion 与家族回退变体随费率解析一并继承类别，带速度档标记的变体永不继承 Free。由于成本是查询时现算，刷新定价快照会 retroactively 作用于全部历史，无需 schema migration 或重建。该折算是标准成本参考，不是账号实际账单。
 

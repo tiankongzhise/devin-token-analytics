@@ -428,14 +428,53 @@ def _select_pg_rows(
 
 
 def _insert_pulled_rows(sqlite_conn: sqlite3.Connection, table: str, pulled: list[dict[str, Any]]) -> int:
-    rows = []
     columns = set(_sqlite_columns(table))
+    rows = []
     for original in pulled:
         rows.append({key: value for key, value in original.items() if key in columns})
+    if not rows:
+        return 0
+
+    key_column = SYNCABLE_TABLES[table]
+    keys = []
+    seen = set()
+    for row in rows:
+        key = str(row.get(key_column) or "")
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    existing: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(keys), 500):
+        chunk = keys[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for old in db_rows(
+            sqlite_conn,
+            f'SELECT * FROM "{table}" WHERE "{key_column}" IN ({placeholders})',
+            tuple(chunk),
+        ):
+            existing[str(old.get(key_column) or "")] = old
+
+    analysis_columns = {
+        "devices": {"device_label", "hostname"},
+        "accounts": {"user_id", "org_id", "account_label"},
+    }.get(table)
+    changed = []
+    analysis_relevant_change = False
+    for row in rows:
+        key = str(row.get(key_column) or "")
+        old = existing.get(key)
+        if old is None or any(old.get(column) != row.get(column) for column in columns):
+            changed.append(row)
+            if analysis_columns is None or old is None or any(old.get(column) != row.get(column) for column in analysis_columns):
+                analysis_relevant_change = True
+    if not changed:
+        return 0
     with sqlite_conn:
         # Replicated rows are never enqueued again; only newly observed local facts enter outbox.
-        insert_rows(sqlite_conn, table, rows)
-    return len(rows)
+        insert_rows(sqlite_conn, table, changed)
+        if analysis_relevant_change:
+            set_sync_meta(sqlite_conn, "analysis_dirty", "1")
+    return len(changed)
 
 
 def _rebuild_episode_tables(sqlite_conn: sqlite3.Connection) -> None:

@@ -21,12 +21,17 @@ import time
 from typing import Any, Mapping
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .analyze import analyze_database
+from .analysis_check import run_analysis_check
+from .analyze_fast import analyze_database_fast
 from .db import (
+    analysis_needs_rebuild,
     connect,
     enqueue_sync_rows,
+    get_sync_meta,
     insert_missing_rows,
     insert_rows,
+    mark_analysis_clean,
+    mark_analysis_dirty,
     replace_analysis_data,
     rows as db_rows,
     set_sync_meta,
@@ -39,7 +44,7 @@ from .pricing import build_cost_analysis
 from .extract import (
     build_rate_limit_episodes,
     build_usage_quota_episodes,
-    extract_limit_events,
+    extract_limit_events_incremental,
     extract_usage_events,
     read_session_titles,
 )
@@ -53,6 +58,8 @@ SHUTDOWN_HEADER = "X-Devin-Token-Analytics-Shutdown"
 SHUTDOWN_HEADER_VALUE = "confirmed"
 PORTABLE_BUNDLE_HEADER = "X-Devin-Token-Analytics-Portable-Bundle"
 PORTABLE_BUNDLE_HEADER_VALUE = "confirmed"
+VERIFY_ANALYSIS_HEADER = "X-Devin-Token-Analytics-Verify-Analysis"
+VERIFY_ANALYSIS_HEADER_VALUE = "confirmed"
 
 
 class WebUIHTTPServer(ThreadingHTTPServer):
@@ -278,8 +285,13 @@ def perform_incremental_sync(
             "SELECT COALESCE(MAX(first_row_id),0) FROM usage_events WHERE device_id=?",
             (identity.device.device_id,),
         ).fetchone()[0]
+        raw_log_scan_state = get_sync_meta(conn, "log_scan_state")
     finally:
         conn.close()
+    try:
+        log_scan_state = json.loads(raw_log_scan_state) if raw_log_scan_state else None
+    except json.JSONDecodeError:
+        log_scan_state = None
     since_row_id = max(0, int(max_row or 0) - 5000)
     usage_rows, stats = extract_usage_events(
         devin_db_path,
@@ -287,7 +299,10 @@ def perform_incremental_sync(
         since_row_id=since_row_id,
         cutoff_epoch=cutoff_epoch,
     )
-    all_rate_rows, all_usage_quota_rows = extract_limit_events(log_dir)
+    all_rate_rows, all_usage_quota_rows, next_log_scan_state, log_scan_stats = extract_limit_events_incremental(
+        log_dir,
+        previous_state=log_scan_state,
+    )
     rate_rows = [
         row for row in all_rate_rows
         if int(row.get("timestamp_epoch") or 0) < cutoff_epoch
@@ -318,17 +333,38 @@ def perform_incremental_sync(
             enqueue_sync_rows(conn, "usage_events", inserted_usage_rows)
             enqueue_sync_rows(conn, "rate_limit_events", inserted_rate_rows)
             enqueue_sync_rows(conn, "usage_quota_events", inserted_quota_rows)
+            if inserted_usage or inserted_rate or inserted_quota:
+                mark_analysis_dirty(conn)
             upsert_dimension_rows(conn, device_row, account_rows, enqueue=True)
             set_sync_meta(conn, "local_device_id", identity.device.device_id)
             set_sync_meta(conn, "local_device_label", identity.device.device_label)
+            set_sync_meta(
+                conn,
+                "log_scan_state",
+                json.dumps(next_log_scan_state, ensure_ascii=False, separators=(",", ":")),
+            )
             all_rate_rows = db_rows(conn, "SELECT * FROM rate_limit_events ORDER BY timestamp_epoch")
             episodes = build_rate_limit_episodes(all_rate_rows)
-            conn.execute("DELETE FROM rate_limit_episodes")
-            insert_rows(conn, "rate_limit_episodes", episodes)
+            existing_episodes = sorted(
+                db_rows(conn, "SELECT * FROM rate_limit_episodes"),
+                key=lambda row: str(row.get("episode_id") or ""),
+            )
+            new_episodes = sorted(episodes, key=lambda row: str(row.get("episode_id") or ""))
+            if existing_episodes != new_episodes:
+                conn.execute("DELETE FROM rate_limit_episodes")
+                insert_rows(conn, "rate_limit_episodes", episodes)
+                mark_analysis_dirty(conn)
             all_quota_rows = db_rows(conn, "SELECT * FROM usage_quota_events ORDER BY timestamp_epoch")
             usage_quota_episodes = build_usage_quota_episodes(all_quota_rows)
-            conn.execute("DELETE FROM usage_quota_episodes")
-            insert_rows(conn, "usage_quota_episodes", usage_quota_episodes)
+            existing_quota_episodes = sorted(
+                db_rows(conn, "SELECT * FROM usage_quota_episodes"),
+                key=lambda row: str(row.get("episode_id") or ""),
+            )
+            new_quota_episodes = sorted(usage_quota_episodes, key=lambda row: str(row.get("episode_id") or ""))
+            if existing_quota_episodes != new_quota_episodes:
+                conn.execute("DELETE FROM usage_quota_episodes")
+                insert_rows(conn, "usage_quota_episodes", usage_quota_episodes)
+                mark_analysis_dirty(conn)
             import_run = {
                 "imported_at_utc": iso_utc(started),
                 "device_id": identity.device.device_id,
@@ -348,13 +384,21 @@ def perform_incremental_sync(
                     f"incremental_sync=1; since_row_id={since_row_id}; cutoff_epoch={cutoff_epoch}; "
                     f"inserted_usage={inserted_usage}; inserted_rate_events={inserted_rate}; "
                     f"inserted_usage_quota_events={inserted_quota}; "
+                    f"log_files_scanned={log_scan_stats.get('log_files_scanned', 0)}; "
+                    f"log_files_skipped={log_scan_stats.get('log_files_skipped', 0)}; "
                     "cutoff=previous complete minute"
                 ),
             }
             insert_rows(conn, "import_runs", [import_run])
-        tables, context = analyze_database(conn)
-        replace_analysis_data(conn, tables)
-        write_markdown_report(conn, report_path, context, {**stats, **import_run, "assistant_metric_rows": stats.get("assistant_metric_rows", 0)})
+        reference_epoch = int(started.timestamp())
+        analysis_rebuilt = False
+        if analysis_needs_rebuild(conn, reference_epoch=reference_epoch):
+            tables, context = analyze_database_fast(conn, reference_epoch=reference_epoch)
+            replace_analysis_data(conn, tables)
+            write_markdown_report(conn, report_path, context, {**stats, **import_run, "assistant_metric_rows": stats.get("assistant_metric_rows", 0)})
+            with conn:
+                mark_analysis_clean(conn, reference_epoch=reference_epoch)
+            analysis_rebuilt = True
         total_usage = conn.execute("SELECT count(*) FROM usage_events").fetchone()[0]
         return {
             "ok": True,
@@ -369,6 +413,9 @@ def perform_incremental_sync(
             "episodes": len(episodes),
             "usage_quota_episodes": len(usage_quota_episodes),
             "total_usage_events": total_usage,
+            "analysis_rebuilt": analysis_rebuilt,
+            "analysis_engine": "sql-preaggregated-single-pass" if analysis_rebuilt else "skipped-clean",
+            "log_scan": log_scan_stats,
         }
     finally:
         conn.close()
@@ -503,6 +550,21 @@ def make_handler(
                     return
                 _json_response(self, result)
                 return
+            if path == "/api/verify-analysis":
+                if not _is_loopback_client(self):
+                    _json_response(self, {"ok": False, "error": "analysis verification is limited to loopback clients"}, 403)
+                    return
+                if self.headers.get(VERIFY_ANALYSIS_HEADER) != VERIFY_ANALYSIS_HEADER_VALUE:
+                    _json_response(self, {"ok": False, "error": "missing analysis verification confirmation header"}, 403)
+                    return
+                conn = connect(sqlite_path)
+                try:
+                    _json_response(self, run_analysis_check(conn))
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    _json_response(self, {"ok": False, "error": str(exc)}, 500)
+                finally:
+                    conn.close()
+                return
             if path == "/api/shutdown":
                 if not _is_loopback_client(self):
                     _json_response(self, {"ok": False, "error": "shutdown is limited to loopback clients"}, 403)
@@ -558,7 +620,10 @@ def _refresh_analysis_after_pg_pull(sqlite_path: Path, report_path: Path, result
         return
     conn = connect(sqlite_path)
     try:
-        tables, context = analyze_database(conn)
+        reference_epoch = int(time.time())
+        if not analysis_needs_rebuild(conn, reference_epoch=reference_epoch):
+            return
+        tables, context = analyze_database_fast(conn, reference_epoch=reference_epoch)
         replace_analysis_data(conn, tables)
         latest_import = conn.execute("SELECT * FROM import_runs ORDER BY id DESC LIMIT 1").fetchone()
         stats = dict(latest_import) if latest_import else {}
@@ -567,6 +632,8 @@ def _refresh_analysis_after_pg_pull(sqlite_path: Path, report_path: Path, result
         stats.setdefault("formula_mismatches", 0)
         stats.setdefault("source_db_size", 0)
         write_markdown_report(conn, report_path, context, stats)
+        with conn:
+            mark_analysis_clean(conn, reference_epoch=reference_epoch)
     finally:
         conn.close()
 

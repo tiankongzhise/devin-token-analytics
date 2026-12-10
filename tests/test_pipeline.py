@@ -19,8 +19,10 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from devin_token_analytics.analysis_check import compare_analysis_values, run_analysis_check
 from devin_token_analytics.analyze import (
     aggregate_events,
+    analyze_database,
     build_period_comparisons,
     build_period_usage,
     build_rate_limit_recovery,
@@ -31,8 +33,24 @@ from devin_token_analytics.analyze import (
     summarize_devices,
     summarize_models,
 )
+from devin_token_analytics.analyze_fast import analyze_database_fast
 from devin_token_analytics.config import PgSyncConfig, inject_dsn_credentials, resolve_pg_sync_config
-from devin_token_analytics.db import connect, enqueue_sync_rows, insert_rows, replace_import_data, rows as db_rows, USAGE_EVENT_SCHEMA, RATE_LIMIT_EVENT_SCHEMA
+from devin_token_analytics.db import (
+    analysis_needs_rebuild,
+    connect,
+    enqueue_sync_rows,
+    get_sync_meta,
+    insert_missing_rows,
+    insert_rows,
+    mark_analysis_clean,
+    mark_analysis_dirty,
+    replace_import_data,
+    rows as db_rows,
+    set_sync_meta,
+    TABLE_SCHEMAS,
+    USAGE_EVENT_SCHEMA,
+    RATE_LIMIT_EVENT_SCHEMA,
+)
 from devin_token_analytics.identity import (
     NO_ACCOUNT_KEY,
     annotate_fact_rows,
@@ -53,6 +71,7 @@ from devin_token_analytics.pgsql_sync import (
     PUSH_ORDER,
     PgSyncError,
     _connect_postgres,
+    _insert_pulled_rows,
     _sqlite_columns,
     _upsert_pg_rows,
     get_sync_status,
@@ -65,6 +84,7 @@ from devin_token_analytics.pgsql_sync import (
     validate_pg_schema,
 )
 from devin_token_analytics.extract import (
+    extract_limit_events_incremental,
     extract_rate_limit_events,
     extract_usage_events,
     extract_usage_quota_events,
@@ -80,6 +100,8 @@ from devin_token_analytics.webserver import (
     PORTABLE_BUNDLE_HEADER_VALUE,
     SHUTDOWN_HEADER,
     SHUTDOWN_HEADER_VALUE,
+    VERIFY_ANALYSIS_HEADER,
+    VERIFY_ANALYSIS_HEADER_VALUE,
     WEBUI_SERVICE_NAME,
     WebUIHTTPServer,
     _query_dashboard,
@@ -412,6 +434,63 @@ class WebServerPortableBundleTests(unittest.TestCase):
                 server.server_close()
 
 
+class WebServerAnalysisVerificationTests(unittest.TestCase):
+    def test_static_ui_contains_analysis_verification_control(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="verify-analysis"', index_html)
+        self.assertIn("校对", index_html)
+        self.assertIn("/api/verify-analysis", app_js)
+        self.assertIn(VERIFY_ANALYSIS_HEADER, app_js)
+        self.assertIn("一致通过", app_js)
+        self.assertIn("不一致异常", app_js)
+
+    def test_verify_analysis_endpoint_returns_consistency_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sqlite_path = root / "analytics.db"
+            conn = connect(sqlite_path)
+            conn.close()
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("<html></html>", encoding="utf-8")
+            report_path = root / "report.md"
+            report_path.write_text("# report", encoding="utf-8")
+            handler = make_handler(root / "source.db", root / "logs", sqlite_path, report_path, web_root)
+            server = WebUIHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, name="test-webui-verify", daemon=True)
+            thread.start()
+            try:
+                unconfirmed = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/api/verify-analysis",
+                    data=b"",
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(unconfirmed, timeout=3)
+                self.assertEqual(raised.exception.code, 403)
+
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/api/verify-analysis",
+                    data=b"",
+                    method="POST",
+                    headers={VERIFY_ANALYSIS_HEADER: VERIFY_ANALYSIS_HEADER_VALUE},
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["consistent"])
+        self.assertEqual(payload["status"], "pass")
+        self.assertEqual(payload["message"], "一致通过")
+        self.assertEqual(payload["mismatch_count"], 0)
+        self.assertIn("python_reference", payload["duration_ms"])
+        self.assertIn("optimized", payload["duration_ms"])
+
+
 class WebServerShutdownTests(unittest.TestCase):
     def test_static_ui_contains_shutdown_control(self) -> None:
         index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
@@ -635,6 +714,55 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(events[0]["session_id"], "volcano-lungfish")
         self.assertEqual(events[0]["event_type"], "acp_error")
 
+    def test_incremental_log_scan_skips_unchanged_files_and_keeps_overlap_keys_stable(self) -> None:
+        rate_line = (
+            "2026-11-27T12:19:24.397937Z  WARN affogato::agent::control_loop: "
+            "error=Inference(ServerError(message=Reached free model rate limit. Your limit will reset in 1 hour (at 14:01 UTC).)) "
+            "Transient inference error; retrying on next iteration\n"
+        )
+        session_line = (
+            "2026-11-27T12:19:24.398545Z  INFO session_db_call:session_db_job: chisel_agent::session_db: "
+            "Saved 0 message nodes for session alive-chicory\n"
+        )
+        quota_line = (
+            "2026-11-27T12:20:01.000000Z  WARN chisel_core::translator: ACP: agent error (ResourceExhausted): "
+            "Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            log = log_dir / "devin-incremental.log"
+            log.write_text(rate_line + session_line, encoding="utf-8")
+
+            initial_free, initial_quota, state, stats = extract_limit_events_incremental(log_dir)
+            unchanged_free, unchanged_quota, state, unchanged_stats = extract_limit_events_incremental(
+                log_dir,
+                previous_state=state,
+            )
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(quota_line)
+            appended_free, appended_quota, state, appended_stats = extract_limit_events_incremental(
+                log_dir,
+                previous_state=state,
+            )
+            final_free, final_quota, _state, final_stats = extract_limit_events_incremental(
+                log_dir,
+                previous_state=state,
+            )
+
+        self.assertEqual(len(initial_free), 1)
+        self.assertEqual(initial_quota, [])
+        self.assertEqual(stats["log_files_scanned"], 1)
+        self.assertEqual(unchanged_free, [])
+        self.assertEqual(unchanged_quota, [])
+        self.assertEqual(unchanged_stats["log_files_skipped"], 1)
+        self.assertEqual(unchanged_stats["log_lines_scanned"], 0)
+        self.assertEqual({row["event_key"] for row in appended_free}, {initial_free[0]["event_key"]})
+        self.assertEqual(len(appended_quota), 1)
+        self.assertGreater(appended_stats["log_lines_scanned"], 0)
+        self.assertEqual(final_free, [])
+        self.assertEqual(final_quota, [])
+        self.assertEqual(final_stats["log_files_skipped"], 1)
+
 
 class AnalysisTests(unittest.TestCase):
     def test_aggregate_events_uses_documented_token_accounting(self) -> None:
@@ -664,6 +792,143 @@ class AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(result["cache_read_share"], 0.9)
         self.assertAlmostEqual(result["avg_output_tps"], 0.5)
         self.assertEqual(result["cache_creation_reported_generations"], 0)
+
+    def test_fast_analysis_matches_reference_analysis_and_checker_passes(self) -> None:
+        def usage_event(request: str, epoch: int, model: str, project: str, row_id: int) -> dict:
+            row = {}
+            for name, sql_type in USAGE_EVENT_SCHEMA:
+                if sql_type.startswith("INTEGER"):
+                    row[name] = 0
+                elif sql_type.startswith("REAL"):
+                    row[name] = None
+                else:
+                    row[name] = ""
+            row.update({
+                "event_key": stable_event_key("usage", "device-a", request),
+                "device_id": "device-a",
+                "account_key": "account-a",
+                "account_attribution": "test",
+                "request_id": request,
+                "message_id": f"message-{request}",
+                "session_id": f"session-{request}",
+                "project_name": project,
+                "working_directory": f"E:\\github\\{project}",
+                "session_model": model,
+                "generation_model": model,
+                "finish_reason": "stop",
+                "finished_at_epoch": epoch,
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_tokens": 20,
+                "cache_creation_tokens": 0 if model.startswith("swe-") else 2,
+                "context_input_tokens": 30 if model.startswith("swe-") else 32,
+                "total_tokens": 35 if model.startswith("swe-") else 37,
+                "input_reported": 1,
+                "output_reported": 1,
+                "cache_read_reported": 1,
+                "cache_creation_reported": 0 if model.startswith("swe-") else 1,
+                "context_input_reported": 1,
+                "ttft_ms": 500.0,
+                "total_time_ms": 5000.0,
+                "rows_seen": 1,
+                "first_row_id": row_id,
+                "first_node_id": row_id,
+            })
+            return row
+
+        def table_row(table: str, values: dict) -> dict:
+            row = {}
+            for name, sql_type in TABLE_SCHEMAS[table]:
+                if name == "id":
+                    continue
+                if sql_type.startswith("INTEGER"):
+                    row[name] = 0
+                elif sql_type.startswith("REAL"):
+                    row[name] = None
+                else:
+                    row[name] = ""
+            row.update(values)
+            return row
+
+        day_start = local_day_start_epoch(date(2026, 11, 28))
+        events = [
+            usage_event("req-free-a", day_start + 3600, "swe-2-1-max", "project-a", 1),
+            usage_event("req-free-b", day_start + 3660, "swe-2-flash", "project-a", 2),
+            usage_event("req-recovery", day_start + 4500, "swe-2-1-max", "project-a", 4),
+            usage_event("req-paid", day_start + 7200, "claude-opus-5-5-high", "project-b", 3),
+        ]
+        first_hit = day_start + 4000
+        first_reset = day_start + 4300
+        second_hit = day_start + 5000
+        rate_episodes = [
+            table_row("rate_limit_episodes", {
+                "episode_id": "rate-ep-1",
+                "account_key": "account-a",
+                "first_seen_epoch": first_hit,
+                "last_seen_epoch": first_hit,
+                "reset_at_epoch": first_reset,
+                "event_count": 1,
+                "message": "rate limit 1",
+            }),
+            table_row("rate_limit_episodes", {
+                "episode_id": "rate-ep-2",
+                "account_key": "account-a",
+                "first_seen_epoch": second_hit,
+                "last_seen_epoch": second_hit,
+                "reset_at_epoch": day_start + 5300,
+                "event_count": 1,
+                "message": "rate limit 2",
+            }),
+        ]
+        usage_quota_episodes = [
+            table_row("usage_quota_episodes", {
+                "episode_id": "quota-ep-1",
+                "account_key": "account-a",
+                "quota_period": "weekly",
+                "first_seen_epoch": day_start + 7300,
+                "last_seen_epoch": day_start + 7300,
+                "event_count": 1,
+                "message": "quota",
+            })
+        ]
+        reference_epoch = day_start + 12 * 3600
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                with conn:
+                    insert_rows(conn, "usage_events", events)
+                    insert_rows(conn, "rate_limit_episodes", rate_episodes)
+                    insert_rows(conn, "usage_quota_episodes", usage_quota_episodes)
+                    insert_rows(conn, "devices", [{
+                        "device_id": "device-a",
+                        "device_label": "Device A",
+                        "hostname": "host-a",
+                        "first_seen_at_utc": "u",
+                        "last_seen_at_utc": "u",
+                    }])
+                    insert_rows(conn, "accounts", [{
+                        "account_key": "account-a",
+                        "user_id": "user-a",
+                        "team_account_id": "team-a",
+                        "org_id": "org-a",
+                        "account_label": "Account A",
+                        "first_seen_at_utc": "u",
+                        "last_seen_at_utc": "u",
+                    }])
+                reference_tables, reference_context = analyze_database(conn, reference_epoch=reference_epoch)
+                fast_tables, fast_context = analyze_database_fast(conn, reference_epoch=reference_epoch)
+                counter = {"count": 0}
+                mismatches = compare_analysis_values(
+                    {"tables": reference_tables, "context": reference_context},
+                    {"tables": fast_tables, "context": fast_context},
+                    counter=counter,
+                )
+                check = run_analysis_check(conn)
+            finally:
+                conn.close()
+        self.assertEqual(counter["count"], 0, mismatches[:3])
+        self.assertTrue(check["consistent"], check["mismatches"][:3])
+        self.assertEqual(check["message"], "一致通过")
 
     def test_daily_periods_are_zero_filled_and_compare_with_previous_day(self) -> None:
         events = [
@@ -1126,6 +1391,106 @@ class ReplicationStorageTests(unittest.TestCase):
         self.assertEqual(usage_count, 1)
         self.assertEqual(episode_count, 1)
         self.assertEqual(pending, 0)
+
+    def test_analysis_dirty_state_tracks_clean_day_and_cross_midnight_refresh(self) -> None:
+        day_start = local_day_start_epoch(date(2026, 11, 28))
+        next_day = local_day_start_epoch(date(2026, 11, 29))
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                initial = analysis_needs_rebuild(conn, reference_epoch=day_start)
+                with conn:
+                    conn.execute("INSERT INTO summary_scopes (scope, label) VALUES (?, ?)", ("current_day_all", "today"))
+                    mark_analysis_clean(conn, reference_epoch=day_start)
+                clean_same_day = analysis_needs_rebuild(conn, reference_epoch=day_start + 3600)
+                clean_next_day = analysis_needs_rebuild(conn, reference_epoch=next_day + 3600)
+                with conn:
+                    mark_analysis_dirty(conn)
+                dirty_same_day = analysis_needs_rebuild(conn, reference_epoch=day_start + 7200)
+            finally:
+                conn.close()
+        self.assertTrue(initial)
+        self.assertFalse(clean_same_day)
+        self.assertTrue(clean_next_day)
+        self.assertTrue(dirty_same_day)
+
+    def test_insert_missing_rows_deduplicates_against_existing_keys(self) -> None:
+        first = self.usage_row("device-a", "req-a", 10)
+        duplicate = self.usage_row("device-a", "req-a", 99)
+        second = self.usage_row("device-a", "req-b", 20)
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                with conn:
+                    inserted_first = insert_missing_rows(conn, "usage_events", [first], "event_key")
+                    inserted_second = insert_missing_rows(conn, "usage_events", [duplicate, second], "event_key")
+                rows = db_rows(conn, "SELECT request_id, total_tokens FROM usage_events ORDER BY request_id")
+            finally:
+                conn.close()
+        self.assertEqual(len(inserted_first), 1)
+        self.assertEqual([row["request_id"] for row in inserted_second], ["req-b"])
+        self.assertEqual(rows, [
+            {"request_id": "req-a", "total_tokens": 10},
+            {"request_id": "req-b", "total_tokens": 20},
+        ])
+
+    def test_insert_pulled_rows_skips_unchanged_rows_and_marks_only_real_changes_dirty(self) -> None:
+        row = self.usage_row("remote-device", "req-remote", 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                first = _insert_pulled_rows(conn, "usage_events", [row])
+                first_dirty = get_sync_meta(conn, "analysis_dirty")
+                with conn:
+                    set_sync_meta(conn, "analysis_dirty", "0")
+                second = _insert_pulled_rows(conn, "usage_events", [row])
+                second_dirty = get_sync_meta(conn, "analysis_dirty")
+                changed = dict(row)
+                changed["total_tokens"] = 11
+                third = _insert_pulled_rows(conn, "usage_events", [changed])
+                third_dirty = get_sync_meta(conn, "analysis_dirty")
+                stored = db_rows(conn, "SELECT request_id, total_tokens FROM usage_events")
+            finally:
+                conn.close()
+        self.assertEqual(first, 1)
+        self.assertEqual(first_dirty, "1")
+        self.assertEqual(second, 0)
+        self.assertEqual(second_dirty, "0")
+        self.assertEqual(third, 1)
+        self.assertEqual(third_dirty, "1")
+        self.assertEqual(stored, [{"request_id": "req-remote", "total_tokens": 11}])
+
+    def test_insert_pulled_dimension_rows_ignore_non_analysis_timestamp_only_changes(self) -> None:
+        row = {
+            "account_key": "account-a",
+            "user_id": "user-a",
+            "team_account_id": "team-a",
+            "org_id": "org-a",
+            "account_label": "Account A",
+            "first_seen_at_utc": "first",
+            "last_seen_at_utc": "last-1",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                first = _insert_pulled_rows(conn, "accounts", [row])
+                with conn:
+                    set_sync_meta(conn, "analysis_dirty", "0")
+                timestamp_only = dict(row)
+                timestamp_only["last_seen_at_utc"] = "last-2"
+                second = _insert_pulled_rows(conn, "accounts", [timestamp_only])
+                timestamp_dirty = get_sync_meta(conn, "analysis_dirty")
+                label_changed = dict(timestamp_only)
+                label_changed["account_label"] = "Account A2"
+                third = _insert_pulled_rows(conn, "accounts", [label_changed])
+                label_dirty = get_sync_meta(conn, "analysis_dirty")
+            finally:
+                conn.close()
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 1)
+        self.assertEqual(timestamp_dirty, "0")
+        self.assertEqual(third, 1)
+        self.assertEqual(label_dirty, "1")
 
     def test_pg_schema_validation_and_error_redaction(self) -> None:
         self.assertEqual(validate_pg_schema("public"), "public")

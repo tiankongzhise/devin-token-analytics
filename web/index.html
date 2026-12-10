@@ -8,10 +8,11 @@
 <header class="topbar">
   <div><h1>Devin Token 用量分析</h1><p class="subtitle">SQLite 驱动的本地报告 · 不导出对话内容</p></div>
   <nav class="tabs"><button class="tab active" data-page="overview">总览</button><button class="tab" data-page="dimension">设备/账号</button><button class="tab" data-page="period">周期分析</button><button class="tab" data-page="cost">成本折算</button><button class="tab" data-page="limit">限流分析</button><button class="tab" data-page="portable">迁移包</button></nav>
-  <div class="actions"><button id="time-mode">UTC</button><button id="token-mode">示意</button><button id="sync">同步数据</button><button id="refresh">刷新</button><a class="button secondary" href="/report.md" target="_blank">Markdown</a><button id="shutdown" class="danger">关闭服务</button></div>
+  <div class="actions"><button id="time-mode">UTC</button><button id="token-mode">示意</button><button id="sync">同步数据</button><button id="verify-analysis" title="用原 Python 聚合重新计算并与当前 SQL 预聚合/单遍聚合结果逐项比较">校对</button><button id="refresh">刷新</button><a class="button secondary" href="/report.md" target="_blank">Markdown</a><button id="shutdown" class="danger">关闭服务</button></div>
 </header>
 <main>
   <div id="status" class="status">正在载入 dashboard…</div>
+  <div id="verify-result" class="verify-result hidden"></div>
 
   <div id="page-overview" class="page">
     <section class="cards" id="kpis"></section>

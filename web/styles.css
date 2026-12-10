@@ -65,6 +65,12 @@ button.danger { border-color: #a54a43; background: linear-gradient(180deg, #b950
 }
 .status.error { color: var(--danger); }
 .status.ok { color: var(--accent-2); }
+.verify-result { margin: .8rem 0; padding: .8rem; border: 1px solid var(--border); border-radius: .7rem; background: rgba(255,255,255,.025); overflow-wrap: anywhere; font-size: .9rem; }
+.verify-result.ok { color: var(--accent-2); }
+.verify-result.error { color: var(--danger); }
+.verify-result .detail { margin-top: .45rem; color: var(--muted); }
+.verify-result ul { margin: .5rem 0 0; padding-left: 1.2rem; color: var(--muted); }
+.verify-result code { color: var(--text); }
 
 .cards {
   display: grid;

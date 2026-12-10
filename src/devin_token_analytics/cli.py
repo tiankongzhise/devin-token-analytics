@@ -7,10 +7,11 @@ from datetime import datetime
 from pathlib import Path
 import sys
 
-from .analyze import analyze_database
+from .analyze_fast import analyze_database_fast
 from .config import resolve_pg_sync_config
 from .db import (
     connect,
+    mark_analysis_clean,
     replace_analysis_data,
     replace_import_data,
     rows as db_rows,
@@ -205,7 +206,7 @@ def command_import(args: argparse.Namespace) -> dict:
 def command_analyze(args: argparse.Namespace) -> dict:
     conn = connect(args.sqlite_path)
     try:
-        tables, context = analyze_database(conn)
+        tables, context = analyze_database_fast(conn)
         replace_analysis_data(conn, tables)
     finally:
         conn.close()
@@ -216,7 +217,7 @@ def command_report(args: argparse.Namespace, context: dict | None = None, import
     conn = connect(args.sqlite_path)
     try:
         if context is None:
-            tables, context = analyze_database(conn)
+            tables, context = analyze_database_fast(conn)
             replace_analysis_data(conn, tables)
         latest_import = conn.execute(
             "SELECT * FROM import_runs ORDER BY id DESC LIMIT 1"
@@ -228,7 +229,10 @@ def command_report(args: argparse.Namespace, context: dict | None = None, import
         stats.setdefault("source_db_size", 0)
         if import_stats:
             stats.update(import_stats)
-        return write_markdown_report(conn, args.report_path, context, stats)
+        path = write_markdown_report(conn, args.report_path, context, stats)
+        with conn:
+            mark_analysis_clean(conn)
+        return path
     finally:
         conn.close()
 

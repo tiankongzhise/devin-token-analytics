@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterable, Mapping, Any
 
 from .identity import stable_event_key, resolve_device_identity
-from .timeutil import UTC, iso_utc
+from .timeutil import UTC, epoch_to_local, iso_utc
 from datetime import datetime
 
 SCHEMA_VERSION = 6
@@ -631,10 +631,26 @@ def insert_missing_rows(
     materialized = [dict(row) for row in rows]
     if not materialized:
         return []
-    existing = {
-        str(row[0])
-        for row in conn.execute(f'SELECT "{key_column}" FROM "{table}"')
-    }
+    candidate_keys = []
+    seen = set()
+    for row in materialized:
+        key = str(row.get(key_column) or "")
+        if key and key not in seen:
+            seen.add(key)
+            candidate_keys.append(key)
+    existing = set()
+    # SQLite commonly accepts at most 999 host parameters. Keeping the lookup
+    # candidate-scoped avoids reading the whole fact table on every incremental sync.
+    for start in range(0, len(candidate_keys), 500):
+        chunk = candidate_keys[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        existing.update(
+            str(row[0])
+            for row in conn.execute(
+                f'SELECT "{key_column}" FROM "{table}" WHERE "{key_column}" IN ({placeholders})',
+                tuple(chunk),
+            )
+        )
     missing = [row for row in materialized if str(row.get(key_column) or "") not in existing]
     insert_rows(conn, table, missing)
     return missing
@@ -689,6 +705,32 @@ def get_sync_meta(conn: sqlite3.Connection, key: str, default: str | None = None
     return row[0] if row else default
 
 
+def mark_analysis_dirty(conn: sqlite3.Connection) -> None:
+    """Record that derived analysis tables/report no longer match fact tables."""
+    set_sync_meta(conn, "analysis_dirty", "1")
+
+
+def mark_analysis_clean(conn: sqlite3.Connection, reference_epoch: int | None = None) -> None:
+    """Record a successful analysis+report rebuild for the current local day."""
+    epoch = int(reference_epoch if reference_epoch is not None else datetime.now(UTC).timestamp())
+    set_sync_meta(conn, "analysis_dirty", "0")
+    set_sync_meta(conn, "analysis_local_date", epoch_to_local(epoch).date().isoformat())
+
+
+def analysis_needs_rebuild(conn: sqlite3.Connection, reference_epoch: int | None = None) -> bool:
+    """Return whether derived analysis output is dirty or crossed a local-day boundary."""
+    if get_sync_meta(conn, "analysis_dirty", "1") != "0":
+        return True
+    epoch = int(reference_epoch if reference_epoch is not None else datetime.now(UTC).timestamp())
+    if get_sync_meta(conn, "analysis_local_date") != epoch_to_local(epoch).date().isoformat():
+        return True
+    try:
+        scope_count = conn.execute("SELECT COUNT(*) FROM summary_scopes").fetchone()[0]
+    except sqlite3.Error:
+        return True
+    return scope_count == 0
+
+
 def upsert_dimension_rows(
     conn: sqlite3.Connection,
     device_row: Mapping[str, Any],
@@ -696,8 +738,14 @@ def upsert_dimension_rows(
     enqueue: bool = True,
 ) -> None:
     """Merge device/account metadata while preserving first-seen timestamps."""
+    analysis_relevant_change = False
     device = dict(device_row)
-    existing = conn.execute('SELECT first_seen_at_utc FROM devices WHERE device_id=?', (device.get("device_id"),)).fetchone()
+    existing = conn.execute(
+        'SELECT first_seen_at_utc, device_label, hostname FROM devices WHERE device_id=?',
+        (device.get("device_id"),),
+    ).fetchone()
+    if existing is None or existing[1] != device.get("device_label") or existing[2] != device.get("hostname"):
+        analysis_relevant_change = True
     if existing and existing[0] and device.get("first_seen_at_utc") and str(existing[0]) < str(device["first_seen_at_utc"]):
         device["first_seen_at_utc"] = existing[0]
     insert_rows(conn, "devices", [device])
@@ -705,11 +753,23 @@ def upsert_dimension_rows(
     merged_accounts = []
     for original in account_rows:
         account = dict(original)
-        existing = conn.execute('SELECT first_seen_at_utc FROM accounts WHERE account_key=?', (account.get("account_key"),)).fetchone()
+        existing = conn.execute(
+            'SELECT first_seen_at_utc, user_id, org_id, account_label FROM accounts WHERE account_key=?',
+            (account.get("account_key"),),
+        ).fetchone()
+        if (
+            existing is None
+            or existing[1] != account.get("user_id")
+            or existing[2] != account.get("org_id")
+            or existing[3] != account.get("account_label")
+        ):
+            analysis_relevant_change = True
         if existing and existing[0] and account.get("first_seen_at_utc") and str(existing[0]) < str(account["first_seen_at_utc"]):
             account["first_seen_at_utc"] = existing[0]
         merged_accounts.append(account)
     insert_rows(conn, "accounts", merged_accounts)
+    if analysis_relevant_change:
+        mark_analysis_dirty(conn)
     if enqueue:
         enqueue_sync_rows(conn, "devices", [device])
         enqueue_sync_rows(conn, "accounts", merged_accounts)
@@ -751,6 +811,7 @@ def replace_import_data(
         insert_rows(conn, "rate_limit_episodes", episode_rows)
         insert_rows(conn, "usage_quota_episodes", usage_quota_episode_rows or [])
         insert_rows(conn, "import_runs", [run])
+        mark_analysis_dirty(conn)
         enqueue_sync_rows(conn, "usage_events", usage_rows)
         enqueue_sync_rows(conn, "rate_limit_events", rate_limit_rows)
         enqueue_sync_rows(conn, "usage_quota_events", usage_quota_rows)
