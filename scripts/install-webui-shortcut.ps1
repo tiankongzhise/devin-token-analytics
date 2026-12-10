@@ -18,6 +18,18 @@ if (-not (Test-Path -LiteralPath $StartScript -PathType Leaf)) {
 $PowerShellExe = Join-Path $PSHOME 'powershell.exe'
 if (-not (Test-Path -LiteralPath $PowerShellExe -PathType Leaf)) {
     $PowerShellExe = Join-Path $PSHOME 'pwsh.exe'
+    # Microsoft Store 版 PowerShell 的 $PSHOME 位于带版本号的 WindowsApps 目录，升级后旧路径被删除；优先改用稳定的应用执行别名作为快捷方式目标。
+    if ($PSHOME -like '*\WindowsApps\*') {
+        $AliasPath = $null
+        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $AliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+        }
+        if ($AliasPath -and (Test-Path -LiteralPath $AliasPath -PathType Leaf)) {
+            $PowerShellExe = $AliasPath
+        } elseif (Test-Path -LiteralPath $PowerShellExe -PathType Leaf) {
+            Write-Warning "未找到 pwsh 应用执行别名，快捷方式目标将随 PowerShell 升级而失效：$PowerShellExe"
+        }
+    }
 }
 if (-not (Test-Path -LiteralPath $PowerShellExe -PathType Leaf)) {
     throw "无法定位 PowerShell 可执行文件；PSHOME=$PSHOME"

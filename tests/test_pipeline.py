@@ -201,6 +201,14 @@ class PowerShellLauncherTests(unittest.TestCase):
         self.assertTrue((ROOT / "assets" / "icon.ico").is_file())
         self.assertFalse((ROOT / "start-webui-hidden.vbs").exists())
 
+        portable_installer = (ROOT / "templates" / "portable" / "install-webui-shortcut-portable.ps1").read_text(
+            encoding="utf-8-sig"
+        )
+        for script in (installer_script, portable_installer):
+            self.assertIn("'Microsoft\\WindowsApps\\pwsh.exe'", script)
+            self.assertIn("$PSHOME -like '*\\WindowsApps\\*'", script)
+            self.assertIn("$env:LOCALAPPDATA", script)
+
 
 class PortableBundleTests(unittest.TestCase):
     def make_sources(self, root: Path) -> PortableBundleSources:
