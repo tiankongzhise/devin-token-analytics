@@ -59,7 +59,7 @@ devin-tokens.exe serve     # http://127.0.0.1:8765/ WebUI
 
 ### 升级
 
-下载新版 exe 直接替换即可；`data/`、`reports/` 和用户级配置不受影响。
+下载新版 exe 直接替换即可；`data/`、`reports/` 和用户级配置不受影响。WebUI「更新模型定价」生成的 `data/pricing_snapshot.json` 只是公开模型定价的本地运行时覆盖，也会保留；若新版 exe 内嵌更新的定价基线，启动时会自动忽略日期更旧的覆盖文件（不会删除它）。
 
 ## Maintainer 发版流程
 

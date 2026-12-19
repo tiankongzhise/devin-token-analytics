@@ -191,6 +191,16 @@ svg text { fill: #9fb0c7; font-size: 11px; }
 .portable-result.error { color: var(--danger); }
 .portable-result ul { margin: .5rem 0 0; padding-left: 1.2rem; color: var(--muted); }
 
+.pricing-actions { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; margin: -.2rem 0 .8rem; }
+.pricing-refresh-result { margin: .8rem 0; padding: .8rem; border: 1px solid var(--border); border-radius: .7rem; background: rgba(255,255,255,.025); overflow-wrap: anywhere; font-size: .9rem; }
+.pricing-refresh-result.ok { color: var(--accent-2); }
+.pricing-refresh-result.error { color: var(--danger); }
+.pricing-refresh-result .detail { margin-top: .45rem; color: var(--muted); }
+.pricing-refresh-result ul { margin: .5rem 0 0; padding-left: 1.2rem; color: var(--muted); }
+.pricing-refresh-result details { margin-top: .55rem; color: var(--muted); }
+.pricing-refresh-result summary { cursor: pointer; color: var(--text); }
+.pricing-refresh-result code { color: var(--text); }
+
 @media (max-width: 1100px) {
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid.two { grid-template-columns: 1fr; }

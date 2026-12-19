@@ -40,7 +40,16 @@ from .db import (
 from .identity import annotate_fact_rows, build_identity_context, dimension_rows
 from .pgsql_sync import get_sync_status, start_pg_sync_worker
 from .portable_bundle import MAX_JSON_BODY_BYTES, PortableBundleError, create_portable_bundle
+from . import pricing as pricing_runtime
 from .pricing import build_cost_analysis
+from .pricing_snapshot import (
+    PricingSnapshotError,
+    diff_snapshots,
+    embedded_pricing_snapshot,
+    generate_pricing_snapshot,
+    read_snapshot_json,
+    source_tree_pricing_data_path,
+)
 from .extract import (
     build_rate_limit_episodes,
     build_usage_quota_episodes,
@@ -60,6 +69,10 @@ PORTABLE_BUNDLE_HEADER = "X-Devin-Token-Analytics-Portable-Bundle"
 PORTABLE_BUNDLE_HEADER_VALUE = "confirmed"
 VERIFY_ANALYSIS_HEADER = "X-Devin-Token-Analytics-Verify-Analysis"
 VERIFY_ANALYSIS_HEADER_VALUE = "confirmed"
+PRICING_REFRESH_HEADER = "X-Devin-Token-Analytics-Refresh-Pricing"
+PRICING_REFRESH_HEADER_VALUE = "confirmed"
+PRICING_OVERRIDE_FILENAME = "pricing_snapshot.json"
+_pricing_refresh_lock = threading.Lock()
 
 
 class WebUIHTTPServer(ThreadingHTTPServer):
@@ -261,6 +274,70 @@ def _query_dashboard(conn: sqlite3.Connection, session_titles: dict[str, str] | 
         "minute_peaks": minute_peaks,
         "hourly_series": hourly_series,
         "daily_project": daily_project,
+    }
+
+
+def pricing_override_path(sqlite_path: Path) -> Path:
+    return sqlite_path.parent / PRICING_OVERRIDE_FILENAME
+
+
+def activate_stored_pricing_snapshot(sqlite_path: Path) -> dict[str, Any] | None:
+    """Activate the newest valid local runtime override, if one exists.
+
+    The committed module remains a fallback. An override generated on an older
+    date than a newer embedded release is ignored rather than deleting it.
+    """
+    override_path = pricing_override_path(sqlite_path)
+    if not override_path.exists():
+        return None
+    override = read_snapshot_json(override_path)
+    embedded = embedded_pricing_snapshot()
+    if override.generated_on < embedded.generated_on:
+        view = pricing_runtime.activate_embedded_pricing_snapshot()
+        active = "embedded-newer"
+    else:
+        view = pricing_runtime.activate_pricing_snapshot(override, "runtime-override")
+        active = "runtime-override"
+    return {
+        "active": active,
+        "generated_on": view.generated_on,
+        "override_path": str(override_path),
+        "model_count": len(view.rates),
+    }
+
+
+def perform_pricing_refresh(sqlite_path: Path) -> dict[str, Any]:
+    """Refresh official pricing, persist it, activate it, and audit old rates."""
+    started = time.monotonic()
+    before = pricing_runtime.current_pricing_snapshot()
+    module_path = source_tree_pricing_data_path()
+    override_path = pricing_override_path(sqlite_path)
+    result = generate_pricing_snapshot(
+        module_output_path=module_path,
+        runtime_override_path=override_path,
+        module_required=False,
+    )
+    pricing_runtime.activate_pricing_snapshot(result.snapshot, "runtime-override")
+    after = pricing_runtime.current_pricing_snapshot()
+    audit = diff_snapshots(before, after)
+    snapshot = result.snapshot
+    return {
+        "ok": True,
+        "generated_on": snapshot.generated_on,
+        "docs_table_date": snapshot.docs_table_date,
+        "model_count": len(snapshot.rates),
+        "cli_rate_count": snapshot.cli_rate_count,
+        "docs_rate_count": snapshot.docs_rate_count,
+        "cost_tier_count": len(snapshot.tiers),
+        "free_tier_count": sum(1 for tier in snapshot.tiers.values() if tier == "Free"),
+        "cache_write_missing_count": sum(1 for rates in snapshot.rates.values() if rates[2] is None),
+        "module_output_path": str(result.module_output_path) if result.module_output_path is not None else None,
+        "module_written": result.module_written,
+        "runtime_override_path": str(result.runtime_override_path) if result.runtime_override_path is not None else None,
+        "runtime_override_written": result.runtime_override_written,
+        "warnings": list(result.warnings),
+        "audit": audit,
+        "duration_ms": round((time.monotonic() - started) * 1000),
     }
 
 
@@ -510,6 +587,28 @@ def make_handler(
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib API
             path = unquote(urlparse(self.path).path)
+            if path == "/api/refresh-pricing":
+                if not _is_loopback_client(self):
+                    _json_response(self, {"ok": False, "error": "pricing refresh is limited to loopback clients"}, 403)
+                    return
+                if self.headers.get(PRICING_REFRESH_HEADER) != PRICING_REFRESH_HEADER_VALUE:
+                    _json_response(self, {"ok": False, "error": "missing pricing refresh confirmation header"}, 403)
+                    return
+                if not _pricing_refresh_lock.acquire(blocking=False):
+                    _json_response(self, {"ok": False, "error": "pricing refresh is already running"}, 409)
+                    return
+                try:
+                    try:
+                        result = perform_pricing_refresh(sqlite_path)
+                    except PricingSnapshotError as exc:
+                        _json_response(self, {"ok": False, "error": str(exc)}, 502)
+                    except (OSError, ValueError) as exc:
+                        _json_response(self, {"ok": False, "error": str(exc)}, 500)
+                    else:
+                        _json_response(self, result)
+                finally:
+                    _pricing_refresh_lock.release()
+                return
             if path == "/api/portable-bundle":
                 if not _is_loopback_client(self):
                     _json_response(self, {"ok": False, "error": "portable bundle generation is limited to loopback clients"}, 403)
@@ -652,6 +751,16 @@ def serve(
         raise FileNotFoundError(f"SQLite database not found: {sqlite_path}")
     if not web_root.exists():
         raise FileNotFoundError(f"Web root not found: {web_root}")
+    try:
+        pricing_activation = activate_stored_pricing_snapshot(sqlite_path)
+    except PricingSnapshotError as exc:
+        _safe_print(f"Invalid local pricing override ignored: {exc}")
+    else:
+        if pricing_activation and pricing_activation["active"] == "runtime-override":
+            _safe_print(
+                "Using refreshed pricing snapshot "
+                f"{pricing_activation['generated_on']} ({pricing_activation['model_count']} models)."
+            )
     sync_worker = (
         start_pg_sync_worker(
             sqlite_path,

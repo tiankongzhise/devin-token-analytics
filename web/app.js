@@ -7,6 +7,8 @@ const PORTABLE_BUNDLE_HEADER = 'X-Devin-Token-Analytics-Portable-Bundle';
 const PORTABLE_BUNDLE_HEADER_VALUE = 'confirmed';
 const VERIFY_ANALYSIS_HEADER = 'X-Devin-Token-Analytics-Verify-Analysis';
 const VERIFY_ANALYSIS_HEADER_VALUE = 'confirmed';
+const PRICING_REFRESH_HEADER = 'X-Devin-Token-Analytics-Refresh-Pricing';
+const PRICING_REFRESH_HEADER_VALUE = 'confirmed';
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -702,7 +704,8 @@ function renderCosts() {
   table($('cost-catalog-table'), ['模型', '类别 / tier', '输入 $/1M', '缓存读 $/1M', '缓存写 $/1M', '输出 $/1M', '定价来源'], catalogRows, '无定价目录');
 
   const meta = costs.pricing_meta || {};
-  $('cost-pricing-meta').textContent = `快照生成 ${meta.generated_on || '—'} · 文档表 ${meta.docs_table_date || '—'} · 来源：devin models list（账号级）+ docs.devin.ai/desktop/models`;
+  const snapshotKind = meta.runtime_override_active ? '运行时覆盖快照' : '内嵌基线快照';
+  $('cost-pricing-meta').textContent = `快照生成 ${meta.generated_on || '—'} · ${snapshotKind} · 文档表 ${meta.docs_table_date || '—'} · 来源：devin models list（账号级）+ docs.devin.ai/desktop/models`;
   $('cost-rules').innerHTML = `<ul class="muted rules">${(meta.rules || []).map((rule) => `<li>${esc(rule)}</li>`).join('')}</ul>`;
 }
 
@@ -803,6 +806,7 @@ async function shutdownService() {
     $('sync').disabled = true;
     $('verify-analysis').disabled = true;
     $('refresh').disabled = true;
+    $('refresh-pricing').disabled = true;
     $('portable-generate').disabled = true;
     return;
   }
@@ -855,6 +859,93 @@ async function verifyAnalysis() {
     if (!state.serverStopped) {
       button.disabled = false;
       button.textContent = '校对';
+    }
+  }
+}
+
+function pricingRateText(rates) {
+  if (!Array.isArray(rates)) return '—';
+  const labels = ['输入', '缓存读', '缓存写', '输出'];
+  return rates.map((value, index) => {
+    const text = value === null || value === undefined
+      ? '未公布'
+      : `$${Number(value).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 4 })}`;
+    return `${labels[index]} ${text}`;
+  }).join(' / ');
+}
+
+function renderPricingRefreshResult(payload) {
+  const box = $('pricing-refresh-result');
+  const audit = payload.audit || {};
+  const truncated = audit.truncated ? '（变化较多，仅显示部分明细）' : '';
+  const storageText = payload.module_written
+    ? '已更新源码 pricing_data.py，并写入本地运行时覆盖快照。'
+    : payload.module_output_path
+      ? '源码 pricing_data.py 未能更新（见警告）；本次定价已写入本地运行时覆盖快照。'
+      : '当前运行环境没有可写源码快照；本次定价已写入本地运行时覆盖快照。';
+  const warnings = (payload.warnings || []).map((item) => `<li>${esc(item)}</li>`).join('');
+  const addedItems = (audit.added_models || []).map((row) =>
+    `<li><code>${esc(row.model_uid)}</code>：${esc(pricingRateText(row.rates))} · ${esc(costSourceLabel(row.source))} · tier ${esc(row.cost_tier || '无')}</li>`
+  ).join('');
+  const rateChangeItems = (audit.rate_changes || []).map((row) =>
+    `<li><code>${esc(row.model_uid)}</code>：${esc(pricingRateText(row.before))} → ${esc(pricingRateText(row.after))}</li>`
+  ).join('');
+  const tierChangeItems = (audit.tier_changes || []).map((row) =>
+    `<li><code>${esc(row.model_uid)}</code>：tier ${esc(row.before || '无')} → ${esc(row.after || '无')}</li>`
+  ).join('');
+  const sourceChangeItems = (audit.source_changes || []).map((row) =>
+    `<li><code>${esc(row.model_uid)}</code>：${esc(row.before || '—')} → ${esc(row.after || '—')}</li>`
+  ).join('');
+  const removedItems = (audit.removed_models || []).map((uid) => `<li><code>${esc(uid)}</code></li>`).join('');
+
+  box.className = 'pricing-refresh-result ok';
+  box.innerHTML = `<strong>定价更新完成。</strong><div class="detail">${esc(storageText)} 快照日期 ${esc(payload.generated_on || '—')}，共 ${fmtInt(payload.model_count)} 个模型；CLI 定价 ${fmtInt(payload.cli_rate_count)} 行，文档表 ${fmtInt(payload.docs_rate_count)} 行。</div>` +
+    `<div class="detail">老模型核对：比较 ${fmtInt(audit.old_model_count)} 个已在快照中的模型；${fmtInt(audit.unchanged_old_rate_count)} 个费率不变，${fmtInt(audit.rate_change_count)} 个费率已按最新官方来源修正，${fmtInt(audit.tier_change_count)} 个 cost tier 变化，${fmtInt(audit.removed_count)} 个移除。${esc(truncated)}</div>` +
+    (warnings.length ? `<ul class="negative">${warnings}</ul>` : '') +
+    ((audit.added_count || 0) ? `<details open><summary>新增 ${fmtInt(audit.added_count)} 个模型</summary><ul>${addedItems}</ul></details>` : '<p class="muted">没有新增模型。</p>') +
+    ((audit.rate_change_count || 0) ? `<details open><summary>老模型费率修正 ${fmtInt(audit.rate_change_count)} 个</summary><ul>${rateChangeItems}</ul></details>` : '<p class="muted">老模型费率核对通过：没有发现需要修正的数值变化。</p>') +
+    ((audit.tier_change_count || 0) ? `<details open><summary>cost tier 变化 ${fmtInt(audit.tier_change_count)} 个</summary><ul>${tierChangeItems}</ul></details>` : '') +
+    ((audit.removed_count || 0) ? `<details open><summary>移除 ${fmtInt(audit.removed_count)} 个模型</summary><ul>${removedItems}</ul></details>` : '') +
+    ((audit.source_change_count || 0) ? `<details><summary>定价来源标记变化 ${fmtInt(audit.source_change_count)} 个</summary><ul>${sourceChangeItems}</ul></details>` : '');
+}
+
+function renderPricingRefreshError(message) {
+  const box = $('pricing-refresh-result');
+  box.className = 'pricing-refresh-result error';
+  box.innerHTML = `<strong>定价更新失败</strong><div class="detail">${esc(message)}</div>`;
+}
+
+async function refreshPricing() {
+  const button = $('refresh-pricing');
+  const status = $('status');
+  const box = $('pricing-refresh-result');
+  button.disabled = true;
+  button.textContent = '正在更新定价…';
+  box.className = 'pricing-refresh-result';
+  box.innerHTML = '正在运行 devin models list 并抓取 docs.devin.ai 定价表；随后会核对老模型费率并热加载新快照…';
+  status.className = 'status';
+  status.textContent = '正在更新模型定价…';
+  try {
+    const response = await fetch('/api/refresh-pricing', {
+      method: 'POST',
+      headers: { [PRICING_REFRESH_HEADER]: PRICING_REFRESH_HEADER_VALUE },
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    renderPricingRefreshResult(payload);
+    await loadCosts();
+    renderCosts();
+    const audit = payload.audit || {};
+    status.className = 'status ok';
+    status.textContent = `定价更新完成：新增 ${fmtInt(audit.added_count)} 个模型，老模型费率修正 ${fmtInt(audit.rate_change_count)} 个`;
+  } catch (error) {
+    renderPricingRefreshError(error.message);
+    status.className = 'status error';
+    status.textContent = `定价更新失败：${error.message}`;
+  } finally {
+    if (!state.serverStopped) {
+      button.disabled = false;
+      button.textContent = '更新模型定价';
     }
   }
 }
@@ -971,6 +1062,7 @@ async function generatePortableBundle(event) {
 $('refresh').addEventListener('click', load);
 $('sync').addEventListener('click', syncData);
 $('verify-analysis').addEventListener('click', verifyAnalysis);
+$('refresh-pricing').addEventListener('click', refreshPricing);
 $('shutdown').addEventListener('click', shutdownService);
 $('time-mode').addEventListener('click', () => {
   state.timeMode = state.timeMode === 'local' ? 'utc' : 'local';

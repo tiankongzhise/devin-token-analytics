@@ -92,20 +92,42 @@ from devin_token_analytics.extract import (
 )
 from devin_token_analytics.timeutil import local_day_start_epoch, parse_iso_utc
 from devin_token_analytics.periods import reference_specs, shift_months_clamped
+from devin_token_analytics import pricing as pricing_runtime
 from devin_token_analytics.pricing import build_cost_analysis, cost_for_usage, lookup_rate_card
 from devin_token_analytics.pricing_data import MODEL_RATES, RATE_SOURCES
+from devin_token_analytics.pricing_snapshot import (
+    GeneratedPricingSnapshot,
+    PricingSnapshot,
+    PricingSnapshotError,
+    SWE_DISCOUNTED_RATES,
+    SWE_DISCOUNT_NOTE,
+    SWE_FLASH_STANDARD_RATES,
+    SWE_FLASH_NOTE,
+    diff_snapshots,
+    embedded_pricing_snapshot,
+    generate_pricing_snapshot,
+    merge_rates,
+    read_snapshot_json,
+    validate_snapshot,
+    write_snapshot_json,
+)
 from devin_token_analytics.report import write_markdown_report
 from devin_token_analytics.webserver import (
     PORTABLE_BUNDLE_HEADER,
     PORTABLE_BUNDLE_HEADER_VALUE,
+    PRICING_REFRESH_HEADER,
+    PRICING_REFRESH_HEADER_VALUE,
     SHUTDOWN_HEADER,
     SHUTDOWN_HEADER_VALUE,
     VERIFY_ANALYSIS_HEADER,
     VERIFY_ANALYSIS_HEADER_VALUE,
     WEBUI_SERVICE_NAME,
     WebUIHTTPServer,
+    _pricing_refresh_lock,
     _query_dashboard,
+    activate_stored_pricing_snapshot,
     make_handler,
+    pricing_override_path,
 )
 
 
@@ -134,6 +156,25 @@ def assistant_message(request_id: str, output: int = 10, input_tokens: int = 20)
                 },
             },
         }
+    )
+
+
+def pricing_snapshot_with_added_model(uid: str, generated_on: str = "2099-01-01") -> PricingSnapshot:
+    base = embedded_pricing_snapshot()
+    rates = dict(base.rates)
+    sources = dict(base.sources)
+    tiers = dict(base.tiers)
+    rates[uid] = (1.0, 0.1, None, 2.0)
+    sources[uid] = "cli-only"
+    tiers[uid] = "Low cost"
+    return PricingSnapshot(
+        rates=rates,
+        sources=sources,
+        tiers=tiers,
+        generated_on=generated_on,
+        docs_table_date=base.docs_table_date,
+        cli_rate_count=base.cli_rate_count,
+        docs_rate_count=base.docs_rate_count,
     )
 
 
@@ -497,6 +538,151 @@ class WebServerAnalysisVerificationTests(unittest.TestCase):
         self.assertEqual(payload["mismatch_count"], 0)
         self.assertIn("python_reference", payload["duration_ms"])
         self.assertIn("optimized", payload["duration_ms"])
+
+
+class WebServerPricingRefreshTests(unittest.TestCase):
+    def test_static_ui_contains_pricing_refresh_control(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        styles_css = (ROOT / "web" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('id="refresh-pricing"', index_html)
+        self.assertIn("更新模型定价", index_html)
+        self.assertIn('id="pricing-refresh-result"', index_html)
+        self.assertIn("/api/refresh-pricing", app_js)
+        self.assertIn(PRICING_REFRESH_HEADER, app_js)
+        self.assertIn("老模型核对", app_js)
+        self.assertIn(".pricing-refresh-result", styles_css)
+
+    def test_refresh_pricing_endpoint_requires_confirmation_activates_snapshot_and_returns_audit(self) -> None:
+        self.addCleanup(pricing_runtime.activate_embedded_pricing_snapshot)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sqlite_path = root / "analytics.db"
+            conn = connect(sqlite_path)
+            conn.close()
+            web_root = root / "web"
+            web_root.mkdir()
+            (web_root / "index.html").write_text("<html></html>", encoding="utf-8")
+            report_path = root / "report.md"
+            report_path.write_text("# report", encoding="utf-8")
+            handler = make_handler(root / "source.db", root / "logs", sqlite_path, report_path, web_root)
+            server = WebUIHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, name="test-webui-pricing-refresh", daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                refreshed = pricing_snapshot_with_added_model("test-pricing-refresh-model")
+                generation = GeneratedPricingSnapshot(
+                    snapshot=refreshed,
+                    module_output_path=ROOT / "src" / "devin_token_analytics" / "pricing_data.py",
+                    module_written=True,
+                    runtime_override_path=pricing_override_path(sqlite_path),
+                    runtime_override_written=True,
+                )
+                with mock.patch("devin_token_analytics.webserver.generate_pricing_snapshot", return_value=generation) as generate:
+                    unconfirmed = urllib.request.Request(
+                        f"{url}/api/refresh-pricing",
+                        data=b"",
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        urllib.request.urlopen(unconfirmed, timeout=3)
+                    self.assertEqual(raised.exception.code, 403)
+                    generate.assert_not_called()
+
+                    confirmed = urllib.request.Request(
+                        f"{url}/api/refresh-pricing",
+                        data=b"",
+                        method="POST",
+                        headers={PRICING_REFRESH_HEADER: PRICING_REFRESH_HEADER_VALUE},
+                    )
+                    with urllib.request.urlopen(confirmed, timeout=5) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+
+                    generate.assert_called_once_with(
+                        module_output_path=ROOT / "src" / "devin_token_analytics" / "pricing_data.py",
+                        runtime_override_path=pricing_override_path(sqlite_path),
+                        module_required=False,
+                    )
+
+                    with mock.patch("devin_token_analytics.webserver._is_loopback_client", return_value=False):
+                        remote = urllib.request.Request(
+                            f"{url}/api/refresh-pricing",
+                            data=b"",
+                            method="POST",
+                            headers={PRICING_REFRESH_HEADER: PRICING_REFRESH_HEADER_VALUE},
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as raised_remote:
+                            urllib.request.urlopen(remote, timeout=3)
+                        self.assertEqual(raised_remote.exception.code, 403)
+                    self.assertEqual(generate.call_count, 1)
+
+                    self.assertTrue(_pricing_refresh_lock.acquire(blocking=False))
+                    try:
+                        concurrent = urllib.request.Request(
+                            f"{url}/api/refresh-pricing",
+                            data=b"",
+                            method="POST",
+                            headers={PRICING_REFRESH_HEADER: PRICING_REFRESH_HEADER_VALUE},
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as raised_busy:
+                            urllib.request.urlopen(concurrent, timeout=3)
+                        self.assertEqual(raised_busy.exception.code, 409)
+                    finally:
+                        _pricing_refresh_lock.release()
+                    self.assertEqual(generate.call_count, 1)
+
+                    generate.side_effect = PricingSnapshotError("official pricing source unavailable")
+                    failing = urllib.request.Request(
+                        f"{url}/api/refresh-pricing",
+                        data=b"",
+                        method="POST",
+                        headers={PRICING_REFRESH_HEADER: PRICING_REFRESH_HEADER_VALUE},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as raised_failure:
+                        urllib.request.urlopen(failing, timeout=3)
+                    self.assertEqual(raised_failure.exception.code, 502)
+                    self.assertIn("official pricing source unavailable", raised_failure.exception.read().decode("utf-8"))
+                    self.assertEqual(pricing_runtime.current_pricing_view().generated_on, "2099-01-01")
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
+
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["generated_on"], "2099-01-01")
+        self.assertEqual(payload["audit"]["added_count"], 1)
+        self.assertEqual(payload["audit"]["added_models"][0]["model_uid"], "test-pricing-refresh-model")
+        self.assertEqual(pricing_runtime.current_pricing_view().kind, "runtime-override")
+        self.assertIsNotNone(lookup_rate_card("test-pricing-refresh-model"))
+
+    def test_startup_activation_loads_valid_runtime_override(self) -> None:
+        self.addCleanup(pricing_runtime.activate_embedded_pricing_snapshot)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sqlite_path = root / "analytics.db"
+            snapshot = pricing_snapshot_with_added_model("test-startup-override-model")
+            write_snapshot_json(snapshot, pricing_override_path(sqlite_path))
+
+            activation = activate_stored_pricing_snapshot(sqlite_path)
+
+            self.assertEqual(activation["active"], "runtime-override")
+            self.assertEqual(pricing_runtime.current_pricing_view().kind, "runtime-override")
+            self.assertIsNotNone(lookup_rate_card("test-startup-override-model"))
+
+    def test_startup_activation_ignores_override_older_than_embedded_baseline(self) -> None:
+        self.addCleanup(pricing_runtime.activate_embedded_pricing_snapshot)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sqlite_path = root / "analytics.db"
+            snapshot = pricing_snapshot_with_added_model("test-stale-override-model", generated_on="2000-01-01")
+            write_snapshot_json(snapshot, pricing_override_path(sqlite_path))
+
+            activation = activate_stored_pricing_snapshot(sqlite_path)
+
+            self.assertEqual(activation["active"], "embedded-newer")
+            self.assertEqual(pricing_runtime.current_pricing_view().kind, "embedded")
+            self.assertIsNone(lookup_rate_card("test-stale-override-model"))
 
 
 class WebServerShutdownTests(unittest.TestCase):
@@ -1784,6 +1970,124 @@ class ReplicationStorageTests(unittest.TestCase):
         self.assertIn("sync_status", app_js)
 
 
+class PricingSnapshotGeneratorTests(unittest.TestCase):
+    def test_merge_rates_pins_only_standard_speed_swe_variants(self) -> None:
+        cli_rates = {
+            "swe-2-1-max": (2.0, 0.2, None, 10.0),
+            "swe-2-flash-medium": (0.075, 0.0075, None, 0.375),
+        }
+        speed_uids = (
+            "swe-2-1-max-priority",
+            "swe-2-1-max-fast",
+            "swe-2-1-max-lightning",
+            "swe-2-flash-medium-priority",
+            "swe-2-flash-medium-fast",
+            "swe-2-flash-medium-lightning",
+        )
+        for uid in speed_uids:
+            cli_rates[uid] = (9.0, 0.9, None, 45.0)
+
+        merged, sources = merge_rates(cli_rates, {})
+
+        self.assertEqual(merged["swe-2-1-max"], SWE_DISCOUNTED_RATES)
+        self.assertEqual(sources["swe-2-1-max"], SWE_DISCOUNT_NOTE)
+        self.assertEqual(merged["swe-2-flash-medium"], SWE_FLASH_STANDARD_RATES)
+        self.assertEqual(sources["swe-2-flash-medium"], SWE_FLASH_NOTE)
+        for uid in speed_uids:
+            self.assertEqual(merged[uid], (9.0, 0.9, None, 45.0), uid)
+            self.assertEqual(sources[uid], "cli-only", uid)
+
+    def test_validate_snapshot_rejects_speed_variant_pinned_to_free_model_rate(self) -> None:
+        snapshot = pricing_snapshot_with_added_model("swe-2-1-max-priority")
+        snapshot.rates["swe-2-1-max-priority"] = SWE_DISCOUNTED_RATES
+        snapshot.sources["swe-2-1-max-priority"] = SWE_DISCOUNT_NOTE
+        with self.assertRaises(PricingSnapshotError):
+            validate_snapshot(snapshot)
+
+    def test_snapshot_json_roundtrip_preserves_full_catalog(self) -> None:
+        snapshot = embedded_pricing_snapshot()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pricing_snapshot.json"
+            write_snapshot_json(snapshot, path)
+            loaded = read_snapshot_json(path)
+        self.assertEqual(loaded.rates, snapshot.rates)
+        self.assertEqual(loaded.sources, snapshot.sources)
+        self.assertEqual(loaded.tiers, snapshot.tiers)
+        self.assertEqual(loaded.generated_on, snapshot.generated_on)
+
+    def test_read_snapshot_json_rejects_non_finite_rates_and_bad_dates(self) -> None:
+        snapshot = embedded_pricing_snapshot()
+        payload = snapshot.as_json_dict()
+        first_uid = sorted(payload["rates"])[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_rate_path = Path(tmp) / "bad-rate.json"
+            bad_rate = json.loads(json.dumps(payload))
+            bad_rate["rates"][first_uid][0] = float("nan")
+            bad_rate_path.write_text(json.dumps(bad_rate), encoding="utf-8")
+            with self.assertRaises(PricingSnapshotError):
+                read_snapshot_json(bad_rate_path)
+
+            bad_date_path = Path(tmp) / "bad-date.json"
+            bad_date = json.loads(json.dumps(payload))
+            bad_date["generated_on"] = "not-a-date"
+            bad_date_path.write_text(json.dumps(bad_date), encoding="utf-8")
+            with self.assertRaises(PricingSnapshotError):
+                read_snapshot_json(bad_date_path)
+
+    def test_generate_writes_valid_module_and_runtime_override_artifacts(self) -> None:
+        snapshot = embedded_pricing_snapshot()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module_path = root / "pricing_data.py"
+            override_path = root / "pricing_snapshot.json"
+            with mock.patch("devin_token_analytics.pricing_snapshot.collect_pricing_snapshot", return_value=snapshot):
+                result = generate_pricing_snapshot(
+                    module_output_path=module_path,
+                    runtime_override_path=override_path,
+                    module_required=True,
+                )
+
+            self.assertTrue(result.module_written)
+            self.assertTrue(result.runtime_override_written)
+            module_text = module_path.read_text(encoding="utf-8")
+            compile(module_text, str(module_path), "exec")
+            self.assertIn("MODEL_COST_TIERS", module_text)
+            self.assertEqual(read_snapshot_json(override_path).rates, snapshot.rates)
+
+    def test_diff_snapshots_reports_old_model_rate_audit(self) -> None:
+        before = PricingSnapshot(
+            rates={
+                "old-same": (1.0, 0.1, 1.25, 2.0),
+                "old-changed": (2.0, 0.2, 2.5, 4.0),
+                "old-removed": (3.0, 0.3, 3.75, 6.0),
+            },
+            sources={"old-same": "cli+docs", "old-changed": "cli+docs", "old-removed": "cli+docs"},
+            tiers={"old-same": "Low cost", "old-changed": "Med cost", "old-removed": "High cost"},
+            generated_on="2026-01-01",
+        )
+        after = PricingSnapshot(
+            rates={
+                "old-same": (1.0, 0.1, 1.25, 2.0),
+                "old-changed": (2.5, 0.25, 3.0, 5.0),
+                "new-model": (4.0, 0.4, None, 8.0),
+            },
+            sources={"old-same": "cli+docs", "old-changed": "cli+docs", "new-model": "cli-only"},
+            tiers={"old-same": "Low cost", "old-changed": "High cost", "new-model": "Med cost"},
+            generated_on="2026-01-02",
+        )
+
+        audit = diff_snapshots(before, after)
+
+        self.assertEqual(audit["old_model_count"], 2)
+        self.assertEqual(audit["unchanged_old_rate_count"], 1)
+        self.assertEqual(audit["added_count"], 1)
+        self.assertEqual(audit["removed_count"], 1)
+        self.assertEqual(audit["rate_change_count"], 1)
+        self.assertEqual(audit["tier_change_count"], 1)
+        self.assertEqual(audit["rate_changes"][0]["model_uid"], "old-changed")
+        self.assertEqual(audit["added_models"][0]["model_uid"], "new-model")
+
+
 class PricingTests(unittest.TestCase):
     def usage_row(self, request: str, model: str, day: str, input_tokens: int, output_tokens: int, cache_read: int, cache_creation: int) -> dict:
         row = {}
@@ -1841,6 +2145,34 @@ class PricingTests(unittest.TestCase):
         card = lookup_rate_card("swe-2-flash-medium")
         self.assertIsNotNone(card)
         self.assertEqual((card.input, card.cache_read, card.cache_write, card.output), (0.1, 0.01, 0.125, 0.5))
+
+    def test_new_models_use_current_cli_official_rates(self) -> None:
+        helium = lookup_rate_card("gemini-helium-xhigh")
+        self.assertIsNotNone(helium)
+        self.assertEqual((helium.input, helium.cache_read, helium.cache_write, helium.output), (1.5, 0.08, None, 7.5))
+        self.assertEqual(helium.cost_class, "usage")
+
+        astra = lookup_rate_card("gpt-6-3-astra-high")
+        self.assertEqual((astra.input, astra.output), (8.0, 40.0))
+        astra_priority = lookup_rate_card("gpt-6-3-astra-high-priority")
+        self.assertEqual((astra_priority.input, astra_priority.output), (16.0, 80.0))
+
+        deepseek = lookup_rate_card("deepseek-v4-1-flash-1214-high")
+        self.assertEqual((deepseek.input, deepseek.cache_read, deepseek.output), (0.3, 0.01, 1.2))
+        self.assertIsNone(deepseek.cache_write)
+
+    def test_swe_priority_variants_use_live_rates_and_usage_class_not_free_pins(self) -> None:
+        card = lookup_rate_card("swe-2-1-max-priority")
+        self.assertIsNotNone(card)
+        self.assertEqual((card.input, card.cache_read, card.cache_write, card.output), (0.5, 0.05, None, 2.5))
+        self.assertEqual(card.source, "cli-only")
+        self.assertEqual(card.cost_tier, "Med cost")
+        self.assertEqual(card.cost_class, "usage")
+
+        flash = lookup_rate_card("swe-2-flash-medium-priority")
+        self.assertEqual((flash.input, flash.cache_read, flash.cache_write, flash.output), (0.1, 0.01, None, 0.5))
+        self.assertEqual(flash.source, "cli-only")
+        self.assertEqual(flash.cost_class, "usage")
 
     def test_fusion_resolves_to_lead_model_rates(self) -> None:
         card = lookup_rate_card("fusion-claude-opus-5-low-sidekick-claude-haiku-5-5-medium")
@@ -1907,7 +2239,16 @@ class PricingTests(unittest.TestCase):
         for uid, rates in MODEL_RATES.items():
             self.assertEqual(len(rates), 4, uid)
             self.assertIn(uid, RATE_SOURCES, uid)
-        for required in ("swe-2-1-max", "swe-2-max", "claude-opus-5-5-high", "gemini-4-carbon-high"):
+        for required in (
+            "swe-2-1-max",
+            "swe-2-max",
+            "claude-opus-5-5-high",
+            "gemini-4-carbon-high",
+            "gemini-helium-xhigh",
+            "gpt-6-3-astra-high",
+            "deepseek-v4-1-flash-1214-high",
+            "swe-2-1-max-priority",
+        ):
             self.assertIn(required, MODEL_RATES)
         self.assertNotIn("compactor", MODEL_RATES)
         self.assertFalse(any(uid.startswith("fusion-") for uid in MODEL_RATES))
@@ -1994,7 +2335,14 @@ class PricingTests(unittest.TestCase):
             card = lookup_rate_card(uid)
             self.assertEqual(card.cost_tier, "Free", uid)
             self.assertEqual(card.cost_class, "free", uid)
-        for uid in ("swe-2-1-max-lightning", "swe-2-flash-high-lightning", "claude-opus-5-5-high", "gemini-4-carbon-high"):
+        for uid in (
+            "swe-2-1-max-lightning",
+            "swe-2-1-max-priority",
+            "swe-2-flash-high-lightning",
+            "swe-2-flash-medium-priority",
+            "claude-opus-5-5-high",
+            "gemini-4-carbon-high",
+        ):
             card = lookup_rate_card(uid)
             self.assertEqual(card.cost_class, "usage", uid)
             self.assertNotEqual(card.cost_tier, "Free", uid)

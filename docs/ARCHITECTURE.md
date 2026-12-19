@@ -12,7 +12,7 @@
 | `analyze.py` | 原 Python 聚合参考实现：token 汇总、scope、设备/账号/项目/模型/session、period、bucket、同环比；限额窗口按服务端账号维度分组（同一账号跨设备共享）；保留为人工校对基准 |
 | `analyze_fast.py` | 生产分析实现：事件一次性规范化、维度汇总单遍聚合、分钟/小时/项目分钟 bucket 由 SQLite 预聚合 additive metrics 后在 Python 内补齐分位数；输出契约与 `analyze.py` 保持一致 |
 | `analysis_check.py` | 手动一致性校对：同一 reference time 下运行原 Python 聚合与优化实现，递归比较全部分析表/context，返回“一致通过”或“不一致异常”及差异路径 |
-| `pricing.py` + `pricing_data.py` | 标准 API 成本折算：Devin 官方定价快照（`scripts/generate_pricing_snapshot.py` 生成，含费率与 cost_tier 计费类别）、模型费率解析（精确/fusion lead/家族回退，类别随解析继承）、按日×模型查询时成本聚合并按 free/usage/unpriced 拆分；不写派生表 |
+| `pricing.py` + `pricing_data.py` + `pricing_snapshot.py` | 标准 API 成本折算：Devin 官方定价快照（`scripts/generate_pricing_snapshot.py` 是生成器入口，核心获取/合并/校验/原子写入逻辑在 `pricing_snapshot.py`，含费率与 cost_tier 计费类别）、模型费率解析（精确/fusion lead/家族回退，类别随解析继承）、按日×模型查询时成本聚合并按 free/usage/unpriced 拆分；不写派生表 |
 | `report.py` | 中文 Markdown 报告 |
 | `cli.py` | `import` / `analyze` / `report` / `sync` / `all` / `serve` 编排 |
 | `webserver.py` + `web/` | localhost WebUI；JSON API 直接查询 SQLite，前端为原生 HTML/CSS/JS；session 标题仅作运行时显示注释 |
@@ -97,7 +97,9 @@ PostgreSQL 权限分为人工初始化和运行时同步两层。`scripts/pgsql/
 
 `POST /api/verify-analysis` 是顶部「校对」按钮使用的手动验证接口，仅接受 loopback 客户端，并要求 `X-Devin-Token-Analytics-Verify-Analysis: confirmed` 自定义头，避免被浏览器跨站请求误触发成 CPU 密集型任务。它在同一固定 reference epoch 下完整运行 `analyze.py` 原 Python 参考聚合和 `analyze_fast.py` 优化聚合，递归比较全部 17 张分析表及 scope/context；响应 `consistent/status/message`、两种实现耗时、行数和最多前 30 条差异路径/值。前端把结果显式渲染为「一致通过」或「不一致异常」。该接口只读 SQLite，不更新分析表、报告或同步状态，因此执行较慢但不会影响常态增量同步路径。
 
-`/api/costs` 支撑「成本折算」页：它在查询时从 `usage_events` 按 `finished_at_epoch`（分析设备本地时区换算的自然日，与 `usage_daily` 同口径）× `generation_model` 聚合 token 量，再用 `pricing.py` 的官方定价快照折算美元成本。定价快照是嵌入仓库的生成产物（来源：`devin models list --format json` 账号级实时价与 cost_tier + docs.devin.ai/desktop/models 文档表缓存写价），不依赖运行时网络或 Devin CLI 可用性；长期免费的 swe-2/swe-2.1 非 lightning 变体固定按官方折扣价折算，缓存写按短时长档计费，无官方定价的模型（如 compactor）标记为未定价且其 token 不计入成本。成本同时按计费类别拆成 free / usage / unpriced 三桶：分类依据快照内嵌的 `MODEL_COST_TIERS`（账号目录 cost_tier，Free 变体归入 free，其余计费模型归入 usage），按日、按模型和总计三个维度都给出分列合计；fusion 与家族回退变体随费率解析一并继承类别，带速度档标记的变体永不继承 Free。由于成本是查询时现算，刷新定价快照会 retroactively 作用于全部历史，无需 schema migration 或重建。该折算是标准成本参考，不是账号实际账单。
+`/api/costs` 支撑「成本折算」页：它在查询时从 `usage_events` 按 `finished_at_epoch`（分析设备本地时区换算的自然日，与 `usage_daily` 同口径）× `generation_model` 聚合 token 量，再用 `pricing.py` 当前激活的官方定价快照折算美元成本。离线基线快照是嵌入仓库的生成产物（来源：`devin models list --format json` 账号级实时价与 cost_tier + docs.devin.ai/desktop/models 文档表缓存写价），常态成本查询不依赖运行时网络或 Devin CLI 可用性；长期免费的 swe-2/swe-2.1 标准速度变体固定按官方折扣价折算，缓存写按短时长档计费，无官方定价的模型（如 compactor）标记为未定价且其 token 不计入成本。成本同时按计费类别拆成 free / usage / unpriced 三桶：分类依据快照内嵌的 `MODEL_COST_TIERS`（账号目录 cost_tier，Free 变体归入 free，其余计费模型归入 usage），按日、按模型和总计三个维度都给出分列合计；fusion 与家族回退变体随费率解析一并继承类别，带速度档标记的变体永不继承 Free。由于成本是查询时现算，刷新定价快照会 retroactively 作用于全部历史，无需 schema migration 或重建。该折算是标准成本参考，不是账号实际账单。
+
+`POST /api/refresh-pricing` 是「成本折算 → 定价依据」页「更新模型定价」按钮使用的显式维护接口，仅接受 loopback 客户端，并要求 `X-Devin-Token-Analytics-Refresh-Pricing: confirmed` 自定义头，避免浏览器跨站请求误触发网络获取、CLI 执行和快照写入。后端用非阻塞锁拒绝并发刷新，调用 `pricing_snapshot.py` 执行 `devin models list --format json`、抓取 docs 页面、合并并校验快照（包括 SWE 固定价只应用于标准速度变体、speed/priority 不得误用固定价），再原子写入快照制品并立即把不可变 `PricingView` 热替换进当前进程。源码检出环境会更新 `src/devin_token_analytics/pricing_data.py` 供维护者审查和提交；所有环境都会把同一公开定价快照写到 SQLite 旁的 `pricing_snapshot.json` 作为运行时覆盖，使 PyInstaller/便携二进制不必修改自身嵌入代码。`serve` 启动时读取有效覆盖；若覆盖日期早于更新的内嵌基线则忽略覆盖而不删除文件。接口响应包含新增/移除模型、老模型费率修正、cost tier 与来源变化的 JSON-safe audit，前端据此明确展示“老模型费率核对通过”或具体修正明细。刷新失败不会改写当前激活视图；单个制品采用临时文件原子替换，源码制品写入失败在便携/只读环境中降级为警告，不影响运行时覆盖生效。
 
 Session Top 需要与 Devin 侧栏的用户可见标题一致。后端仅在 loopback 客户端请求 `/api/dashboard` 时调用 `read_session_titles()` 从源 `sessions.db` 读取 `sessions.id → sessions.title` 映射，并把它作为 `session_title` 附加到当次 JSON 响应；前端以标题显示、内部 session id 为 tooltip/API 信息。该映射不写入 `usage_events`、`summary_session`、Markdown 报告或任何可提交产物；缺失标题、旧 schema、源库不可读或非 loopback 客户端都回退为内部 id。
 
