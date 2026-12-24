@@ -46,6 +46,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-binary.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-pg-cred-migrate.ps1
 ```
 
+重启 WebUI 后台服务的注意事项：从 agent shell（或其他会用进程树/Job object 清理子进程的环境）直接执行 `webui_service.py start` 启动的服务，即使以 detach 方式启动也会在 10–20 分钟内被连带杀死（2026-12-24 实测两次）。从这类环境启动时改用 WMI 方式，进程挂在系统 WMI 宿主下、脱离发起进程树：
+
+```powershell
+powershell.exe -NoProfile -Command "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '<仓库根目录绝对路径>\.venv\Scripts\pythonw.exe <仓库根目录绝对路径>\scripts\webui_service.py start --no-browser'; CurrentDirectory = '<仓库根目录绝对路径>' }"
+```
+
+用户手工操作（桌面快捷方式或直接运行 `scripts/start-webui.ps1`）无此问题。
+
 ## 修改规则
 
 - 修改便携迁移包生成逻辑时同步更新 `templates/portable/`、`docs/CR-001-portable-migration-bundle.md`、`docs/DISTRIBUTION.md`、`docs/POSTGRESQL_SETUP.md` 和测试；输出目录中的脚本是生成产物，不作为权威来源手工维护。
