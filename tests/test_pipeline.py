@@ -223,6 +223,87 @@ class PresentationOrderingTests(unittest.TestCase):
             self.assertEqual(positions, sorted(positions), f"report {api_key} should be sorted newest-first")
 
 
+class LimitPosturePresentationTests(unittest.TestCase):
+    def test_dashboard_and_report_headline_use_latest_episode(self) -> None:
+        def episode_row(episode_id: str, epoch: int, local: str, reset_local: str) -> dict:
+            return {
+                "episode_id": episode_id,
+                "account_key": "account-a",
+                "device_ids": "device-a",
+                "first_seen_utc": "u",
+                "first_seen_epoch": epoch,
+                "first_seen_local": local,
+                "last_seen_utc": "u",
+                "last_seen_epoch": epoch,
+                "last_seen_local": local,
+                "reset_at_utc": "u",
+                "reset_at_epoch": epoch + 600,
+                "reset_at_local": reset_local,
+                "event_count": 2,
+                "session_ids": "sess-a",
+                "source_files": "f",
+                "message": "m",
+            }
+
+        rows = [
+            episode_row("ep-prev", 1000, "2026-12-23T20:00:00+08:00", "2026-12-23T20:15:00+08:00"),
+            episode_row("ep-morning", 2000, "2026-12-24T10:22:34+08:00", "2026-12-24T10:24:00+08:00"),
+            episode_row("ep-afternoon", 3000, "2026-12-24T14:44:44+08:00", "2026-12-24T15:01:00+08:00"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                insert_rows(conn, "rate_limit_episodes", rows)
+                payload = _query_dashboard(conn)
+                report_path = Path(tmp) / "report.md"
+                write_markdown_report(conn, report_path, {}, {})
+                report_text = report_path.read_text(encoding="utf-8")
+            finally:
+                conn.close()
+
+        self.assertEqual(payload["rate_limit_episode"]["episode_id"], "ep-afternoon")
+        self.assertEqual(payload["rate_limit_first_of_day_episode"]["episode_id"], "ep-morning")
+        self.assertIn("最近命中限额（本地）", report_text)
+        self.assertIn("2026-12-24T14:44:44+08:00", report_text)
+        self.assertIn("当日首次命中", report_text)
+        self.assertIn("2026-12-24T10:22:34+08:00", report_text)
+        self.assertIn("2026-12-23T20:00:00+08:00", report_text)
+
+    def test_single_episode_of_day_omits_first_of_day_line(self) -> None:
+        row = {
+            "episode_id": "ep-only",
+            "account_key": "account-a",
+            "device_ids": "device-a",
+            "first_seen_utc": "u",
+            "first_seen_epoch": 2000,
+            "first_seen_local": "2026-12-24T10:22:34+08:00",
+            "last_seen_utc": "u",
+            "last_seen_epoch": 2000,
+            "last_seen_local": "2026-12-24T10:22:34+08:00",
+            "reset_at_utc": "u",
+            "reset_at_epoch": 2600,
+            "reset_at_local": "2026-12-24T10:24:00+08:00",
+            "event_count": 1,
+            "session_ids": "sess-a",
+            "source_files": "f",
+            "message": "m",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = connect(Path(tmp) / "analytics.db")
+            try:
+                insert_rows(conn, "rate_limit_episodes", [row])
+                payload = _query_dashboard(conn)
+                report_path = Path(tmp) / "report.md"
+                write_markdown_report(conn, report_path, {}, {})
+                report_text = report_path.read_text(encoding="utf-8")
+            finally:
+                conn.close()
+
+        self.assertEqual(payload["rate_limit_episode"]["episode_id"], "ep-only")
+        self.assertEqual(payload["rate_limit_first_of_day_episode"]["episode_id"], "ep-only")
+        self.assertNotIn("当日首次命中（本地，限额日分析锚点）", report_text)
+
+
 class PowerShellLauncherTests(unittest.TestCase):
     def test_hidden_launcher_and_shortcut_installer_scripts(self) -> None:
         start_script = (ROOT / "scripts" / "start-webui.ps1").read_text(encoding="utf-8-sig")

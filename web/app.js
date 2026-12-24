@@ -158,7 +158,7 @@ function renderKpis() {
   const limitDay = sm.today_through_limit_all || {};
   const ep = d.rate_limit_episode || {};
   $('kpis').innerHTML = [
-    card('首次命中限额', shortTime(ep.first_seen_local), ep.reset_at_local ? `reset ${shortTime(ep.reset_at_local)}` : '无 reset', 'warn'),
+    card('最近命中限额', shortTime(ep.first_seen_local), ep.reset_at_local ? `reset ${shortTime(ep.reset_at_local)}` : '无 reset', 'warn'),
     card('今日免费 total', fmtTok(currentFree.total_tokens), `${fmtInt(currentFree.generations)} generations · SWE`),
     card('今日付费 total', fmtTok(currentPaid.total_tokens), `${fmtInt(currentPaid.generations)} generations · Claude`),
     card('限额日截至 limit total', fmtTok(limitDay.total_tokens), `${fmtInt(limitDay.generations)} generations`),
@@ -176,15 +176,27 @@ function renderLimit() {
     return;
   }
   const ev = d.rate_limit_evidence || {};
+  const firstOfDay = d.rate_limit_first_of_day_episode || {};
+  const firstOfDayLine = firstOfDay.first_seen_epoch && firstOfDay.first_seen_epoch !== ep.first_seen_epoch
+    ? `<div><dt>当日首次命中</dt><dd>${esc(shortTime(firstOfDay.first_seen_local))}（限额日分析锚点）</dd></div>`
+    : '';
   $('limit-details').innerHTML = `<dl class="kv">
-    <div><dt>首次命中</dt><dd>${esc(shortTime(ep.first_seen_local))}</dd></div>
-    <div><dt>首次命中（UTC）</dt><dd>${esc(ep.first_seen_utc)}</dd></div>
+    <div><dt>最近命中</dt><dd>${esc(shortTime(ep.first_seen_local))}</dd></div>
+    <div><dt>最近命中（UTC）</dt><dd>${esc(ep.first_seen_utc)}</dd></div>
     <div><dt>提示重置</dt><dd>${esc(ep.reset_at_local ? shortTime(ep.reset_at_local) : '—')}</dd></div>
+    ${firstOfDayLine}
     <div><dt>关联 session</dt><dd>${esc(ep.session_ids || '—')}</dd></div>
     <div><dt>证据位置</dt><dd>${esc(ev.source_file || '—')}${ev.line_number ? ':' + esc(ev.line_number) : ''}</dd></div>
     <div><dt>原始错误</dt><dd>${esc(ep.message || '—')}</dd></div>
   </dl>
   <p class="muted">限额日志不写模型名；模型上下文需用限额前成功 generation 推断。自 Devin CLI ~3000.18 起限额以 ACP FreeModelLimit 错误投递到对话内部，日志行不带会话标识且限额为账号/设备级；“关联 session”按命中前后免费模型 generation 活动推断。SWE 系列的 cache_creation_tokens 不上报，0 仅代表没有已上报值。</p>`;
+  const epRows = (d.rate_limit_episodes || []).slice().reverse().map((row) => [
+    shortTime(row.first_seen_local),
+    row.reset_at_local ? shortTime(row.reset_at_local) : '—',
+    fmtInt(row.event_count),
+    row.session_ids || '—',
+  ]);
+  table($('limit-episodes'), ['首次命中', 'reset', '事件数', '关联 session'], epRows, '未发现 free model rate limit');
 }
 
 function renderScopes() {

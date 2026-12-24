@@ -85,7 +85,12 @@ def write_markdown_report(
     usage_quota_episodes = db_rows(conn, "SELECT * FROM usage_quota_episodes ORDER BY first_seen_epoch")
     usage_quota_windows = db_rows(conn, "SELECT * FROM usage_quota_windows ORDER BY hit_epoch, window_type")
 
-    target = context.get("target_episode") or (episodes[-1] if episodes else None)
+    target = episodes[-1] if episodes else None
+    first_of_day = None
+    if target:
+        latest_day = str(target.get("first_seen_local") or "")[:10]
+        same_day = [row for row in episodes if str(row.get("first_seen_local") or "")[:10] == latest_day]
+        first_of_day = same_day[0] if same_day else target
     limit_epoch = context.get("limit_epoch")
     trailing_scope = smap.get("trailing_24h_to_limit_all", {})
     trailing_start = trailing_scope.get("start_epoch")
@@ -131,18 +136,23 @@ def write_markdown_report(
     lines.append("限额形态说明：自 Devin CLI ~3000.18 起，免费模型限额不再在 agent 控制循环内重试，而是以 `ACP: agent error (FreeModelLimit)` 直接投递到对话内部展示（对话内提示带 \"Switch to Free + Paid\" 计费尾巴，该尾巴只存在于 UI，不进日志）。此类日志行不带会话标识，且限额是账号/设备级——所有正在使用免费模型的会话会同时收到提示。因此“关联 session”不再是日志行就近猜测，而是按限额命中前后有免费模型 generation 活动的会话推断；只有完全无 usage 证据（例如新会话首条 prompt 即命中）时才回退到日志就近证据。")
     lines.append("")
     if target:
+        headline_rows = [
+            ["最近命中限额（本地）", target.get("first_seen_local")],
+            ["最近命中限额（UTC）", target.get("first_seen_utc")],
+            ["服务端提示的重置时间（本地）", target.get("reset_at_local") or "—"],
+            ["服务端提示的重置时间（UTC）", target.get("reset_at_utc") or "—"],
+        ]
+        if first_of_day and first_of_day.get("first_seen_epoch") != target.get("first_seen_epoch"):
+            headline_rows.append(["当日首次命中（本地，限额日分析锚点）", first_of_day.get("first_seen_local")])
+        headline_rows.extend([
+            ["限额日志事件数", fmt_int(target.get("event_count"))],
+            ["关联 session", target.get("session_ids") or "—"],
+            ["原始错误", target.get("message") or "—"],
+        ])
         lines.append(
             md_table(
                 ["项目", "值"],
-                [
-                    ["首次命中限额（本地）", target.get("first_seen_local")],
-                    ["首次命中限额（UTC）", target.get("first_seen_utc")],
-                    ["服务端提示的重置时间（本地）", target.get("reset_at_local") or "—"],
-                    ["服务端提示的重置时间（UTC）", target.get("reset_at_utc") or "—"],
-                    ["限额日志事件数", fmt_int(target.get("event_count"))],
-                    ["关联 session", target.get("session_ids") or "—"],
-                    ["原始错误", target.get("message") or "—"],
-                ],
+                headline_rows,
             )
         )
         evidence = db_rows(
@@ -184,6 +194,20 @@ def write_markdown_report(
             lines.append(md_table(["口径", "完成时间", "项目", "generation_model", "total_tokens"], inference_rows))
         lines.append("")
         lines.append("注意：用户关注的是 swe-2.1；本地 metrics 中同时存在 `swe-2-1-max`、`swe-2-max`、`swe-2-high`。限额错误没有包含模型字段，因此报告同时给出全部模型与 `swe-2-1-max` 精确口径。")
+        if episodes:
+            lines.append("")
+            lines.append("全部限额 episode（按时间倒序，同一 episode 内的多次命中已按 reset 折叠）：")
+            lines.append("")
+            episode_rows = [
+                [
+                    row.get("first_seen_local"),
+                    row.get("reset_at_local") or "—",
+                    fmt_int(row.get("event_count")),
+                    row.get("session_ids") or "—",
+                ]
+                for row in reversed(episodes)
+            ]
+            lines.append(md_table(["首次命中（本地）", "reset（本地）", "日志事件数", "关联 session"], episode_rows))
     else:
         lines.append("未在已扫描日志中发现 `Reached free model rate limit` 事件；以下窗口以最新 usage event 代替限额点。")
     lines.append("")
