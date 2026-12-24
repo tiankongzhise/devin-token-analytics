@@ -51,6 +51,7 @@ from .pricing_snapshot import (
     source_tree_pricing_data_path,
 )
 from .extract import (
+    attribute_episode_sessions,
     build_rate_limit_episodes,
     build_usage_quota_episodes,
     extract_limit_events_incremental,
@@ -422,6 +423,14 @@ def perform_incremental_sync(
             )
             all_rate_rows = db_rows(conn, "SELECT * FROM rate_limit_events ORDER BY timestamp_epoch")
             episodes = build_rate_limit_episodes(all_rate_rows)
+            episodes = attribute_episode_sessions(
+                episodes,
+                db_rows(
+                    conn,
+                    "SELECT session_id, device_id, account_key, generation_model, finished_at_epoch, total_time_ms"
+                    " FROM usage_events",
+                ),
+            )
             existing_episodes = sorted(
                 db_rows(conn, "SELECT * FROM rate_limit_episodes"),
                 key=lambda row: str(row.get("episode_id") or ""),

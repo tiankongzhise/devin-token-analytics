@@ -29,7 +29,7 @@ from .db import (
     rows as db_rows,
     set_sync_meta,
 )
-from .extract import build_rate_limit_episodes, build_usage_quota_episodes
+from .extract import attribute_episode_sessions, build_rate_limit_episodes, build_usage_quota_episodes
 from .identity import resolve_device_identity
 from .timeutil import UTC, iso_utc
 
@@ -482,7 +482,15 @@ def _rebuild_episode_tables(sqlite_conn: sqlite3.Connection) -> None:
     with sqlite_conn:
         rate_rows = db_rows(sqlite_conn, "SELECT * FROM rate_limit_events ORDER BY timestamp_epoch")
         sqlite_conn.execute("DELETE FROM rate_limit_episodes")
-        insert_rows(sqlite_conn, "rate_limit_episodes", build_rate_limit_episodes(rate_rows))
+        episodes = attribute_episode_sessions(
+            build_rate_limit_episodes(rate_rows),
+            db_rows(
+                sqlite_conn,
+                "SELECT session_id, device_id, account_key, generation_model, finished_at_epoch, total_time_ms"
+                " FROM usage_events",
+            ),
+        )
+        insert_rows(sqlite_conn, "rate_limit_episodes", episodes)
         quota_rows = db_rows(sqlite_conn, "SELECT * FROM usage_quota_events ORDER BY timestamp_epoch")
         sqlite_conn.execute("DELETE FROM usage_quota_episodes")
         insert_rows(sqlite_conn, "usage_quota_episodes", build_usage_quota_episodes(quota_rows))

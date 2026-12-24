@@ -64,6 +64,8 @@ reports/devin_token_report.md + localhost WebUI
 
 日志证据表同样使用设备 namespace 后的 `event_key`；episode 派生键还包含设备与账号，避免多设备/多账号 reset 时间相同造成冲突。`devices`/`accounts` 是可复制元数据，不包含邮箱或 auth token。
 
+免费限额日志有两种形态：旧形态在 agent 控制循环内重试（`Transient inference error`/`Exhausted inference retries` 级联行）；新形态（CLI ~3000.18 起）以 `ACP: agent error (FreeModelLimit)` 投递到对话内展示，事件类型记为 `acp_free_model_limit`，同一投递常被 translator 镜像记录两次。新形态日志行无会话标识且限额为账号/设备级，因此 `rate_limit_episodes.session_ids` 由 `attribute_episode_sessions` 按命中前后免费模型 generation 活动证据推断（命中前 300s 至后 120s 内完成、或生成横跨命中点），无 usage 证据时回退到日志就近证据；日志归因只认 session_db 持久化行的 `for session <slug>`，toolbox exec 的 `session_id=` 行不参与。reset 时间是分钟精度 `(at HH:MM UTC)`；当 reset 分钟与命中同分钟（日志竞争）时不做 +1 天滚动，只有 reset 分钟明确早于命中 2 分钟以上才滚到次日。
+
 全量 `import` 只替换 `device_id` 等于本机设备的事实；已经从 PostgreSQL 拉取的其他设备事实保持不动。新写入的本机事实在同一 SQLite transaction 内进入 `sync_outbox`。聚合表仍是可重建 derived data；`import_runs` 追加审计记录。
 
 WebUI `/api/sync` 与全量 `import` 不同：usage extraction 从本机已导入的最大 `first_row_id` 回退固定 overlap 后扫描，只合并截至上一完整分钟的缺失 `event_key`；日志扫描状态保存在本地 `sync_meta.log_scan_state`，未变化的 `.log`/`.log.gz` 按 size/mtime 跳过，活跃普通日志从 byte offset+line number checkpoint 附近带少量 overlap 续扫，压缩轮换日志视为不可变且签名变化时才重扫。`sync_meta` 还记录 `analysis_dirty` 与 `analysis_local_date`：只有新事实、维度/episode 变化、PostgreSQL 拉入真实变化、首次/缺失聚合或跨过本机自然日边界时才重建分析表和报告；否则同步只追加 `import_runs` 审计并跳过 derived rebuild。分析重建使用 `analyze_fast.py`；原 `analyze.py` 不参与常态路径，专供 `/api/verify-analysis` 人工校对。

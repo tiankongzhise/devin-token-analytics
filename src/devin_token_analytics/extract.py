@@ -300,9 +300,14 @@ _RATE_LIMIT_TEXT = "Reached free model rate limit"
 _USAGE_QUOTA_TEXT = "usage quota has been exhausted"
 _RATE_MESSAGE_RE = re.compile(r"Reached free model rate limit\..*?\(at \d{2}:\d{2} UTC\)\.")
 _USAGE_QUOTA_RE = re.compile(r"Your (daily|weekly) usage quota has been exhausted\.")
-_SESSION_RE = re.compile(r"(?:for session|session_id=)\s*([A-Za-z0-9][A-Za-z0-9_-]*)")
+# Only session_db persistence lines ("Saved N message nodes for session <slug>")
+# name a conversation. Bare "session_id=" lines come from toolbox exec sessions
+# (e.g. session_id=e98d4b or user-named shells like session_id=baseline-tests)
+# and must never be used for conversation attribution.
+_SESSION_RE = re.compile(r"for session\s+([A-Za-z0-9][A-Za-z0-9_-]*)")
 _RESET_RE = re.compile(r"\(at (\d{2}):(\d{2}) UTC\)")
 _TS_RE = re.compile(r"^(\S+)")
+_ACP_FREE_MODEL_LIMIT_MARKER = "ACP: agent error (FreeModelLimit)"
 
 
 def _iter_log_lines(path: Path) -> Iterable[tuple[int, str]]:
@@ -342,7 +347,12 @@ def _parse_reset(timestamp: datetime, line: str) -> datetime | None:
         return None
     hour, minute = int(match.group(1)), int(match.group(2))
     reset = timestamp.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if reset < timestamp:
+    # The displayed reset is minute-precision and the message is composed just
+    # before the log write, so the reset minute can legitimately fall a few
+    # seconds behind the hit timestamp when both share the same minute. Only
+    # roll to the next day when the reset minute is clearly in the past;
+    # otherwise keep the same-day minute instead of corrupting it by +24h.
+    if reset < timestamp - timedelta(minutes=2):
         reset += timedelta(days=1)
     return reset
 
@@ -398,6 +408,15 @@ def _scan_log_lines(path: Path, lines: Iterable[tuple[int, str]]) -> tuple[list[
                 event_type = "retry_exhausted"
             elif "Transient inference error" in line:
                 event_type = "retry_warning"
+            elif _ACP_FREE_MODEL_LIMIT_MARKER in line:
+                # New form (Devin CLI ~3000.18+): the limit is no longer retried
+                # inside the agent control loop. It is delivered straight to the
+                # conversation as an ACP session error tagged FreeModelLimit,
+                # which the IDE renders as the in-conversation notice ending
+                # with the "Switch to Free + Paid" pricing tail. One delivery is
+                # logged per affected ACP session and each is typically mirrored
+                # twice a few milliseconds apart by the translator.
+                event_type = "acp_free_model_limit"
             elif "ACP: agent error" in line:
                 event_type = "acp_error"
             elif "Sending error response" in line:
@@ -696,6 +715,66 @@ def build_rate_limit_episodes(events: list[dict[str, Any]]) -> list[dict[str, An
             }
         )
     return sorted(episodes, key=lambda row: row["first_seen_epoch"])
+
+
+def attribute_episode_sessions(
+    episodes: list[dict[str, Any]],
+    usage_rows: Iterable[dict[str, Any]],
+    before_seconds: int = 300,
+    after_seconds: int = 120,
+) -> list[dict[str, Any]]:
+    """Re-attribute episode session_ids from free-model generation activity.
+
+    Since Devin CLI ~3000.18 the free-model rate limit is delivered as an ACP
+    session error tagged FreeModelLimit and rendered as an in-conversation
+    notice. Those log lines carry no conversation identifier, the limit itself
+    is account/device scoped, and concurrent sessions interleave their
+    session_db persistence lines, so proximity attribution is noise. The
+    affected conversations are better approximated by sessions with free-model
+    generation activity near the hit: generations finished within
+    [hit - before_seconds, hit + after_seconds] or still in flight across the
+    hit. The log-derived session set is kept only when no usage evidence
+    exists, e.g. when a fresh conversation hits the limit on its first prompt.
+    """
+    from .analyze import billing_category
+
+    free_rows = [
+        row
+        for row in usage_rows
+        if row.get("session_id") and billing_category(row.get("generation_model")) == "free"
+    ]
+    output: list[dict[str, Any]] = []
+    for original in episodes:
+        episode = dict(original)
+        hit = original.get("first_seen_epoch")
+        if hit is None:
+            output.append(episode)
+            continue
+        hit_epoch = int(hit)
+        devices = {part for part in str(original.get("device_ids") or "").split(",") if part}
+        account_key = original.get("account_key")
+        active_sessions: set[str] = set()
+        for row in free_rows:
+            if devices and str(row.get("device_id") or "") not in devices:
+                continue
+            if account_key and account_key != "unknown-account" and row.get("account_key") not in {None, account_key}:
+                continue
+            finished = row.get("finished_at_epoch")
+            if finished is None:
+                continue
+            finished = int(finished)
+            if hit_epoch - before_seconds <= finished <= hit_epoch + after_seconds:
+                active_sessions.add(str(row["session_id"]))
+                continue
+            total_time_ms = row.get("total_time_ms")
+            if total_time_ms:
+                started = finished - float(total_time_ms) / 1000.0
+                if started <= hit_epoch <= finished:
+                    active_sessions.add(str(row["session_id"]))
+        if active_sessions:
+            episode["session_ids"] = ",".join(sorted(active_sessions))
+        output.append(episode)
+    return output
 
 
 def build_usage_quota_episodes(events: list[dict[str, Any]], gap_seconds: int = 900) -> list[dict[str, Any]]:

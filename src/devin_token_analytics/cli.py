@@ -23,6 +23,7 @@ from .pgsql_sync import get_sync_status, sync_once
 from .extract import (
     DEFAULT_DB_PATH,
     DEFAULT_LOG_DIR,
+    attribute_episode_sessions,
     build_rate_limit_episodes,
     build_usage_quota_episodes,
     extract_limit_events,
@@ -103,6 +104,7 @@ def _cluster_episodes(
     local_device_id: str,
     local_rate_rows: list[dict],
     local_usage_quota_rows: list[dict],
+    local_usage_rows: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Rebuild episodes from replicated rows plus the new local batch."""
     remote_rate_rows = db_rows(
@@ -115,8 +117,16 @@ def _cluster_episodes(
         "SELECT * FROM usage_quota_events WHERE device_id != ? ORDER BY timestamp_epoch",
         (local_device_id,),
     )
+    remote_usage_rows = db_rows(
+        conn,
+        "SELECT session_id, device_id, account_key, generation_model, finished_at_epoch, total_time_ms"
+        " FROM usage_events WHERE device_id != ?",
+        (local_device_id,),
+    )
+    episodes = build_rate_limit_episodes([*remote_rate_rows, *local_rate_rows])
+    episodes = attribute_episode_sessions(episodes, [*remote_usage_rows, *(local_usage_rows or [])])
     return (
-        build_rate_limit_episodes([*remote_rate_rows, *local_rate_rows]),
+        episodes,
         build_usage_quota_episodes([*remote_quota_rows, *local_usage_quota_rows]),
     )
 
@@ -177,6 +187,7 @@ def command_import(args: argparse.Namespace) -> dict:
             identity.device.device_id,
             rate_rows,
             usage_quota_rows,
+            local_usage_rows=usage_rows,
         )
         replace_import_data(
             conn,

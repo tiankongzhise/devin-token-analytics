@@ -128,6 +128,8 @@ def write_markdown_report(
     lines.append("")
     lines.append("### Free model rate limit")
     lines.append("")
+    lines.append("限额形态说明：自 Devin CLI ~3000.18 起，免费模型限额不再在 agent 控制循环内重试，而是以 `ACP: agent error (FreeModelLimit)` 直接投递到对话内部展示（对话内提示带 \"Switch to Free + Paid\" 计费尾巴，该尾巴只存在于 UI，不进日志）。此类日志行不带会话标识，且限额是账号/设备级——所有正在使用免费模型的会话会同时收到提示。因此“关联 session”不再是日志行就近猜测，而是按限额命中前后有免费模型 generation 活动的会话推断；只有完全无 usage 证据（例如新会话首条 prompt 即命中）时才回退到日志就近证据。")
+    lines.append("")
     if target:
         lines.append(
             md_table(
