@@ -84,6 +84,8 @@ from devin_token_analytics.pgsql_sync import (
     validate_pg_schema,
 )
 from devin_token_analytics.extract import (
+    attribute_episode_sessions,
+    build_rate_limit_episodes,
     extract_limit_events_incremental,
     extract_rate_limit_events,
     extract_usage_events,
@@ -889,6 +891,147 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(event["timestamp_utc"], "2026-11-27T12:19:24.397Z")
         self.assertEqual(event["reset_at_utc"], "2026-11-27T14:01:00.000Z")
         self.assertEqual(event["event_type"], "retry_warning")
+
+    def test_rate_limit_extraction_recognizes_acp_free_model_limit_form(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            log = log_dir / "devin-newform.log"
+            log.write_text(
+                "2026-12-24T02:22:34.168828Z  INFO session_db_call:session_db_job: chisel_agent::session_db: "
+                "Saved 0 message nodes for session berry-mantis\n"
+                "2026-12-24T02:22:34.172584Z  WARN chisel_core::translator: ACP: agent error (FreeModelLimit): "
+                "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. "
+                "Your limit will reset in 26 seconds (at 02:24 UTC).\n",
+                encoding="utf-8",
+            )
+            events = extract_rate_limit_events(log_dir)
+
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["event_type"], "acp_free_model_limit")
+        self.assertEqual(event["session_id"], "berry-mantis")
+        self.assertEqual(event["reset_at_utc"], "2026-12-24T02:24:00.000Z")
+        self.assertEqual(
+            event["message"],
+            "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. "
+            "Your limit will reset in 26 seconds (at 02:24 UTC).",
+        )
+
+    def test_rate_limit_extraction_ignores_toolbox_exec_session_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            log = log_dir / "devin-exec-pollution.log"
+            log.write_text(
+                "2026-12-24T02:22:33.343885Z  INFO toolbox::tools::exec::session_manager: "
+                "session_id=baseline-tests [create_session] creating RawExec session\n"
+                "2026-12-24T02:22:34.172584Z  WARN chisel_core::translator: ACP: agent error (FreeModelLimit): "
+                "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. "
+                "Your limit will reset in 26 seconds (at 02:24 UTC).\n",
+                encoding="utf-8",
+            )
+            events = extract_rate_limit_events(log_dir)
+
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0]["session_id"])
+
+    def test_rate_limit_reset_same_minute_does_not_roll_a_full_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            log = log_dir / "devin-reset-race.log"
+            log.write_text(
+                "2026-12-24T02:24:00.500000Z  WARN chisel_core::translator: ACP: agent error (FreeModelLimit): "
+                "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. "
+                "Your limit will reset in 30 seconds (at 02:24 UTC).\n",
+                encoding="utf-8",
+            )
+            events = extract_rate_limit_events(log_dir)
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["reset_at_utc"], "2026-12-24T02:24:00.000Z")
+
+    def test_rate_limit_reset_rolls_to_next_day_when_minute_clearly_past(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            log = log_dir / "devin-reset-nextday.log"
+            log.write_text(
+                "2026-12-24T23:50:00.000000Z  WARN chisel_core::translator: ACP: agent error (FreeModelLimit): "
+                "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. "
+                "Your limit will reset in 20 minutes (at 00:10 UTC).\n",
+                encoding="utf-8",
+            )
+            events = extract_rate_limit_events(log_dir)
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["reset_at_utc"], "2026-12-25T00:10:00.000Z")
+
+    def test_attribute_episode_sessions_uses_free_model_activity_evidence(self) -> None:
+        hit_epoch = 1_000_000
+        episodes = [
+            {
+                "episode_id": "ep-1",
+                "account_key": "account-a",
+                "device_ids": "device-a",
+                "first_seen_epoch": hit_epoch,
+                "session_ids": "noise-session",
+            }
+        ]
+        usage_rows = [
+            {
+                "session_id": "active-free",
+                "device_id": "device-a",
+                "account_key": "account-a",
+                "generation_model": "swe-2-1-max",
+                "finished_at_epoch": hit_epoch - 60,
+                "total_time_ms": 10_000,
+            },
+            {
+                "session_id": "paid-session",
+                "device_id": "device-a",
+                "account_key": "account-a",
+                "generation_model": "claude-sonnet-4-5",
+                "finished_at_epoch": hit_epoch - 30,
+                "total_time_ms": 10_000,
+            },
+            {
+                "session_id": "idle-session",
+                "device_id": "device-a",
+                "account_key": "account-a",
+                "generation_model": "swe-2-1-max",
+                "finished_at_epoch": hit_epoch - 3_600,
+                "total_time_ms": 10_000,
+            },
+            {
+                "session_id": "other-device",
+                "device_id": "device-b",
+                "account_key": "account-a",
+                "generation_model": "swe-2-1-max",
+                "finished_at_epoch": hit_epoch - 30,
+                "total_time_ms": 10_000,
+            },
+            {
+                "session_id": "spanning-session",
+                "device_id": "device-a",
+                "account_key": "account-a",
+                "generation_model": "swe-2-1-max",
+                "finished_at_epoch": hit_epoch + 400,
+                "total_time_ms": 500_000,
+            },
+        ]
+        enriched = attribute_episode_sessions(episodes, usage_rows)
+        self.assertEqual(enriched[0]["session_ids"], "active-free,spanning-session")
+
+    def test_attribute_episode_sessions_keeps_log_evidence_without_usage_activity(self) -> None:
+        episodes = [
+            {
+                "episode_id": "ep-1",
+                "account_key": "account-a",
+                "device_ids": "device-a",
+                "first_seen_epoch": 1_000_000,
+                "session_ids": "log-derived",
+            }
+        ]
+        enriched = attribute_episode_sessions(episodes, [])
+        self.assertEqual(enriched[0]["session_ids"], "log-derived")
 
 
     def test_usage_quota_extraction_reads_period_and_nearby_session(self) -> None:

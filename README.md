@@ -170,7 +170,7 @@ uv run devin-tokens all --no-pg-sync
 |---|---|
 | `usage_events` | 单设备内按 `request_id` 去重后的 generation 明细；`event_key=device+request`，含设备与 best-effort 账号维度 |
 | `rate_limit_events` | 逐条 free model rate limit 日志证据；`event_key` 按设备 namespace |
-| `rate_limit_episodes` | 按设备/账号分组后按 reset 时间折叠的免费限额事件 |
+| `rate_limit_episodes` | 按设备/账号分组后按 reset 时间折叠的免费限额事件；`session_ids` 按 usage 活动证据推断（见「免费限额形态与归因」） |
 | `usage_quota_events` / `usage_quota_episodes` | 逐条付费 usage quota 日志证据及按设备/账号短时间间隔折叠的命中事件 |
 | `devices` / `accounts` | 已复制设备与账号元数据；账号标签不含邮箱 |
 | `sync_outbox` / `sync_meta` | PostgreSQL store-and-forward 待推送队列与同步水位/状态 |
@@ -184,6 +184,12 @@ uv run devin-tokens all --no-pg-sync
 | `rate_limit_windows` | 每次免费限额命中时的滚动24h与自然日累计对照（仅免费 SWE） |
 | `usage_quota_windows` | 每次付费 quota 命中时的 paid Claude rolling/日历对照窗口 |
 | `import_runs` | 导入审计与数据质量统计 |
+
+## 免费限额形态与归因
+
+Devin 免费模型限额的本地可观测形态发生过一次变化。旧形态（约 2026-12 中旬之前）在 agent 控制循环内重试，日志出现 `Transient inference error` / `Exhausted inference retries` 等级联行；新形态（Devin CLI ~3000.18 起）不再控制循环重试，限额以 `ACP: agent error (FreeModelLimit)` 直接投递到会话，IDE 在对话内部展示提示（结尾带 "Switch to Free + Paid" 计费说明，该尾巴只存在于 UI，不写入日志）。两种形态的日志行都含 `Reached free model rate limit` 与分钟精度 reset 时间 `(at HH:MM UTC)`，提取两种形态都支持；新形态事件类型记为 `acp_free_model_limit`。同一次投递通常被 translator 镜像记录两次（毫秒级间隔），`event_count` 是原始日志证据行数，不等于受影响会话数。
+
+新形态日志行不带会话标识，限额本身是账号/设备级（所有正在使用免费模型的会话会同时收到对话内提示），且会话持久化日志在多会话并发下交错，因此逐条日志的就近 session 归因只是弱证据：episode 的 `session_ids` 优先按「命中前 5 分钟至后 2 分钟内有免费模型 generation 完成、或 generation 横跨命中点」的 usage 证据推断；只有完全无 usage 证据（例如新会话首条 prompt 即命中）时才保留日志就近证据。日志中 toolbox exec 的 `session_id=` 行（如 `session_id=e98d4b`、`session_id=baseline-tests`）不是对话会话，不参与归因。
 
 ## Token 口径
 
