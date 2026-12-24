@@ -183,11 +183,12 @@ def _query_dashboard(conn: sqlite3.Connection, session_titles: dict[str, str] | 
     comparisons = db_rows(conn, "SELECT * FROM period_comparisons ORDER BY period_type, period_key")
     episodes = db_rows(conn, "SELECT * FROM rate_limit_episodes ORDER BY first_seen_epoch")
     target_episode = None
+    first_of_day_episode = None
     if episodes:
-        latest = episodes[-1]
-        latest_day = str(latest.get("first_seen_local") or "")[:10]
+        target_episode = episodes[-1]
+        latest_day = str(target_episode.get("first_seen_local") or "")[:10]
         same_day = [row for row in episodes if str(row.get("first_seen_local") or "")[:10] == latest_day]
-        target_episode = same_day[0] if same_day else latest
+        first_of_day_episode = same_day[0] if same_day else target_episode
     evidence = []
     if target_episode:
         evidence = db_rows(
@@ -252,6 +253,7 @@ def _query_dashboard(conn: sqlite3.Connection, session_titles: dict[str, str] | 
         "generated_at_utc": iso_utc(datetime.now(UTC)),
         "latest_import": latest_import[0] if latest_import else None,
         "rate_limit_episode": target_episode,
+        "rate_limit_first_of_day_episode": first_of_day_episode,
         "rate_limit_episodes": episodes,
         "rate_limit_recovery": recovery,
         "rate_limit_windows": limit_windows,
